@@ -1,6 +1,12 @@
 # laravel-smtp
 
-A production-ready SMTP mail transport for [`laravel-rust`](https://laravel.com/rust) (`0.6` and `0.7`), built on `lettre` (`tokio1` + `rustls`) with automatic **TLS/STARTTLS**, resilient connection pooling with stale-socket retry, and zero extra feature flags. Configures cleanly via standard Laravel `MAIL_*` environment variables, works out of the box with local **Mailpit**, and supports `MAIL_URL` DSNs, `MAIL_CA_CERT` private CAs, `RoundRobinMailer`, and opt-in `MAIL_ENVELOPE_FROM` / `EnvelopeFrom` (`Return-Path`) overrides.
+[![Crates.io](https://img.shields.io/crates/v/laravel-smtp.svg)](https://crates.io/crates/laravel-smtp)
+[![Documentation](https://docs.rs/laravel-smtp/badge.svg)](https://docs.rs/laravel-smtp)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE-MIT)
+
+Lightweight SMTP mail integration for [`laravel-rust`](https://crates.io/crates/laravel-rust) (`0.6` & `0.7`) powered by [`lettre`](https://crates.io/crates/lettre) (`0.11`).
+
+Automatic **TLS/STARTTLS**, resilient connection pooling with stale-socket retry, zero extra feature flags, standard Laravel `MAIL_*` environment variables, out-of-the-box local **Mailpit**, `MAIL_URL` DSNs, `MAIL_CA_CERT` private CAs, `RoundRobinMailer`, and opt-in `MAIL_ENVELOPE_FROM` / `EnvelopeFrom` (`Return-Path`) overrides.
 
 *Unofficial community crate — not affiliated with or endorsed by Laravel.*
 
