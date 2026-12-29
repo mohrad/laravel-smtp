@@ -1,27 +1,44 @@
 use std::fmt;
 use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
+
+use lettre::transport::smtp::client::Certificate;
+use percent_encoding::percent_decode_str;
+use url::{Host, Url};
 
 use crate::error::ConfigError;
 
 /// The name of the mail driver and default mailer registered by [`crate::SmtpServiceProvider`].
 pub const DRIVER: &str = "smtp";
 
-/// Default SMTP host when `MAIL_HOST` is unset or empty.
+/// The name of the round-robin mail driver registered by [`crate::SmtpServiceProvider`].
+pub const ROUND_ROBIN_DRIVER: &str = "smtp-round-robin";
+
+/// Default SMTP host when `MAIL_HOST` and `MAIL_URL` are unset or empty.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 
-/// Default SMTP port when `MAIL_PORT` is unset or empty.
+/// Default SMTP port when `MAIL_PORT` and `MAIL_URL` port are unset or empty.
 pub const DEFAULT_PORT: u16 = 587;
 
 /// Default full-send timeout when `MAIL_TIMEOUT` is unset or empty (120 seconds).
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Default maximum number of idle connections kept in the SMTP pool.
+pub const DEFAULT_POOL_MAX_CONNECTIONS: u32 = 10;
+
+/// Default idle connection timeout for the SMTP pool (60 seconds).
+pub const DEFAULT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Maximum TCP connect timeout passed to `lettre`, regardless of `MAIL_TIMEOUT`.
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Standard SMTPS port using implicit TLS from the first byte.
 pub(crate) const SMTPS_PORT: u16 = 465;
+
+/// Minimum allowed pool idle timeout (1 second).
+const MIN_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How an SMTP connection should negotiate transport security.
 ///
@@ -127,21 +144,28 @@ impl FromStr for Encryption {
 ///
 /// | Setting | Variable(s) | Default |
 /// | --- | --- | --- |
+/// | DSN | `MAIL_URL` | none |
 /// | Host | `MAIL_HOST` | `127.0.0.1` |
-/// | Port | `MAIL_PORT` | `587` |
+/// | Port | `MAIL_PORT` | `587` (`465` for `smtps://` URL) |
 /// | Username | `MAIL_USERNAME` | none |
 /// | Password | `MAIL_PASSWORD` | none |
 /// | Encryption | `MAIL_ENCRYPTION`, `MAIL_SCHEME` | automatic |
 /// | Timeout | `MAIL_TIMEOUT` (seconds) | `120` |
 /// | EHLO domain | `MAIL_EHLO_DOMAIN` (fallback: `APP_URL` host) | machine hostname |
+/// | Private CA cert | `MAIL_CA_CERT` (PEM file path) | none |
+/// | Pool max connections | `MAIL_POOL_MAX_CONNECTIONS` | `10` |
+/// | Pool idle timeout | `MAIL_POOL_IDLE_TIMEOUT` (seconds) | `60` |
 ///
-/// Empty values count as unset. Invalid values are recorded and returned as a [`ConfigError`]
-/// when [`SmtpMailer::validate`] or [`crate::SmtpTransport::new`] runs—never silently falling
-/// back to defaults.
+/// Empty values count as unset. Explicit `MAIL_HOST`, `MAIL_PORT`, `MAIL_USERNAME`,
+/// `MAIL_PASSWORD`, `MAIL_ENCRYPTION`, and `MAIL_SCHEME` override the corresponding fields
+/// parsed from `MAIL_URL`. Invalid values are recorded and returned as a [`ConfigError`] when
+/// [`SmtpMailer::validate`] or [`crate::SmtpTransport::new`] runs—never silently falling back
+/// to defaults.
 ///
 /// # Security
 ///
-/// `password` is always redacted in [`fmt::Debug`] output.
+/// `password` is always redacted in [`fmt::Debug`] output, and `MAIL_URL` parse errors never
+/// echo the raw DSN string.
 ///
 /// ```
 /// use std::time::Duration;
@@ -152,7 +176,9 @@ impl FromStr for Encryption {
 ///     .credentials("user", "secret")
 ///     .encryption(Encryption::StartTls)
 ///     .timeout(Duration::from_secs(60))
-///     .ehlo_domain("app.example.com");
+///     .ehlo_domain("app.example.com")
+///     .pool_max_connections(20)
+///     .pool_idle_timeout(Duration::from_secs(90));
 ///
 /// assert!(!format!("{mailer:?}").contains("secret"));
 /// ```
@@ -173,6 +199,12 @@ pub struct SmtpMailer {
     pub timeout: Duration,
     /// Optional client identity sent in the SMTP `EHLO` command.
     pub ehlo_domain: Option<String>,
+    /// Optional path to a PEM-encoded custom CA root certificate file.
+    pub ca_cert_path: Option<PathBuf>,
+    /// Maximum number of idle connections kept in the connection pool (must be `>= 1`).
+    pub pool_max_connections: u32,
+    /// Idle timeout before unused pooled connections are closed (must be `>= 1s`).
+    pub pool_idle_timeout: Duration,
     /// First environment parsing error encountered, deferred until validation/transport build.
     invalid: Option<ConfigError>,
 }
@@ -185,7 +217,7 @@ impl Default for SmtpMailer {
 
 impl SmtpMailer {
     /// Creates a new mailer configuration for `host` with defaults: port `587`, no credentials,
-    /// [`Encryption::Auto`], and a 120-second timeout.
+    /// [`Encryption::Auto`], a 120-second timeout, and pool limits of 10 connections / 60s idle.
     #[must_use]
     pub fn new(host: impl Into<String>) -> Self {
         Self {
@@ -196,23 +228,67 @@ impl SmtpMailer {
             encryption: Encryption::Auto,
             timeout: DEFAULT_TIMEOUT,
             ehlo_domain: None,
+            ca_cert_path: None,
+            pool_max_connections: DEFAULT_POOL_MAX_CONNECTIONS,
+            pool_idle_timeout: DEFAULT_POOL_IDLE_TIMEOUT,
             invalid: None,
         }
     }
 
+    /// Constructs a mailer configuration from an SMTP DSN URL such as
+    /// `smtp://user:pass@smtp.example.com:587` or `smtps://user:pass@smtp.example.com:465`.
+    ///
+    /// Supports `smtp` (automatic encryption, default port `587`) and `smtps` (implicit TLS,
+    /// default port `465`). Percent-encoded usernames and passwords are decoded while preserving
+    /// leading and trailing spaces in passwords.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::InvalidUrl`] if the URL is malformed, uses an unsupported scheme,
+    /// omits a host, specifies port `0`, or contains non-UTF-8 percent-encoded credentials, or
+    /// [`ConfigError::PasswordWithoutUsername`] if a password is present without a username.
+    pub fn from_url(url: &str) -> Result<Self, ConfigError> {
+        let parsed = parse_dsn(url)?;
+        let mut mailer = Self::new(parsed.host);
+        mailer.port = parsed.port;
+        mailer.username = parsed.username;
+        mailer.password = parsed.password;
+        mailer.encryption = parsed.encryption;
+        mailer.validate()?;
+        Ok(mailer)
+    }
+
     /// Parses mailer configuration using a framework-agnostic environment variable lookup.
     ///
-    /// Empty values count as unset. Any invalid value is stored and surfaced on
-    /// [`SmtpMailer::validate`] or transport construction without silently substituting a
-    /// default.
+    /// Empty values count as unset. Explicit `MAIL_HOST`, `MAIL_PORT`, `MAIL_USERNAME`,
+    /// `MAIL_PASSWORD`, `MAIL_ENCRYPTION`, and `MAIL_SCHEME` override fields from `MAIL_URL`.
+    /// Any invalid value is stored and surfaced on [`SmtpMailer::validate`] or transport
+    /// construction without silently substituting a default.
     #[must_use]
     pub fn from_env_lookup<F>(lookup: F) -> Self
     where
         F: Fn(&str) -> Option<String>,
     {
-        let host = read_trimmed(&lookup, "MAIL_HOST").unwrap_or_else(|| DEFAULT_HOST.to_owned());
-        let mut mailer = Self::new(host);
+        let mut mailer = Self::new(DEFAULT_HOST);
         let mut errors: Vec<ConfigError> = Vec::new();
+        let mut url_encryption: Option<Encryption> = None;
+
+        if let Some(raw_url) = read_trimmed(&lookup, "MAIL_URL") {
+            match parse_dsn(&raw_url) {
+                Ok(parsed) => {
+                    mailer.host = parsed.host;
+                    mailer.port = parsed.port;
+                    mailer.username = parsed.username;
+                    mailer.password = parsed.password;
+                    url_encryption = Some(parsed.encryption);
+                }
+                Err(error) => errors.push(error),
+            }
+        }
+
+        if let Some(host) = read_trimmed(&lookup, "MAIL_HOST") {
+            mailer.host = host;
+        }
 
         if let Some(raw_port) = read_trimmed(&lookup, "MAIL_PORT") {
             match raw_port.parse::<u16>() {
@@ -221,9 +297,14 @@ impl SmtpMailer {
             }
         }
 
-        mailer.username = read_trimmed(&lookup, "MAIL_USERNAME");
+        if let Some(username) = read_trimmed(&lookup, "MAIL_USERNAME") {
+            mailer.username = Some(username);
+        }
+
         // Preserve leading and trailing spaces in passwords since they may be significant.
-        mailer.password = lookup("MAIL_PASSWORD").filter(|value| !value.is_empty());
+        if let Some(password) = lookup("MAIL_PASSWORD").filter(|value| !value.is_empty()) {
+            mailer.password = Some(password);
+        }
 
         let parsed_encryption =
             read_trimmed(&lookup, "MAIL_ENCRYPTION").map(|value| value.parse::<Encryption>());
@@ -235,9 +316,10 @@ impl SmtpMailer {
             }
         }
 
-        mailer.encryption = match (parsed_encryption, parsed_scheme) {
-            (Some(Ok(encryption)), _) if encryption != Encryption::Auto => encryption,
-            (_, Some(Ok(scheme_encryption))) => scheme_encryption,
+        mailer.encryption = match (parsed_encryption, parsed_scheme, url_encryption) {
+            (Some(Ok(encryption)), _, _) if encryption != Encryption::Auto => encryption,
+            (_, Some(Ok(scheme_encryption)), _) => scheme_encryption,
+            (_, _, Some(dsn_encryption)) => dsn_encryption,
             _ => Encryption::Auto,
         };
 
@@ -258,6 +340,29 @@ impl SmtpMailer {
         mailer.ehlo_domain = read_trimmed(&lookup, "MAIL_EHLO_DOMAIN").or_else(|| {
             read_trimmed(&lookup, "APP_URL").and_then(|url| extract_app_url_host(&url))
         });
+
+        mailer.ca_cert_path = read_trimmed(&lookup, "MAIL_CA_CERT").map(PathBuf::from);
+
+        if let Some(raw_max) = read_trimmed(&lookup, "MAIL_POOL_MAX_CONNECTIONS") {
+            match raw_max.parse::<u32>() {
+                Ok(max) if max >= 1 => mailer.pool_max_connections = max,
+                _ => errors.push(ConfigError::InvalidPoolMaxConnections(raw_max)),
+            }
+        }
+
+        if let Some(raw_idle) = read_trimmed(&lookup, "MAIL_POOL_IDLE_TIMEOUT") {
+            let parsed = raw_idle
+                .parse::<f64>()
+                .ok()
+                .filter(|seconds| seconds.is_finite() && *seconds >= 1.0)
+                .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+                .filter(|duration| *duration >= MIN_POOL_IDLE_TIMEOUT);
+
+            match parsed {
+                Some(idle) => mailer.pool_idle_timeout = idle,
+                None => errors.push(ConfigError::InvalidPoolIdleTimeout(raw_idle)),
+            }
+        }
 
         mailer.invalid = errors.into_iter().next();
         mailer
@@ -324,6 +429,40 @@ impl SmtpMailer {
         self
     }
 
+    /// Sets a path to a PEM-encoded custom CA root certificate file trusted alongside the
+    /// default system/webpki roots.
+    #[must_use]
+    pub fn ca_cert_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.ca_cert_path = Some(path.into());
+        if matches!(self.invalid, Some(ConfigError::InvalidCaCert(_))) {
+            self.invalid = None;
+        }
+        self
+    }
+
+    /// Sets the maximum number of idle connections retained by the SMTP connection pool.
+    #[must_use]
+    pub fn pool_max_connections(mut self, max_connections: u32) -> Self {
+        self.pool_max_connections = max_connections;
+        if matches!(
+            self.invalid,
+            Some(ConfigError::InvalidPoolMaxConnections(_))
+        ) {
+            self.invalid = None;
+        }
+        self
+    }
+
+    /// Sets how long unused connections remain open in the SMTP connection pool.
+    #[must_use]
+    pub fn pool_idle_timeout(mut self, idle_timeout: Duration) -> Self {
+        self.pool_idle_timeout = idle_timeout;
+        if matches!(self.invalid, Some(ConfigError::InvalidPoolIdleTimeout(_))) {
+            self.invalid = None;
+        }
+        self
+    }
+
     /// Returns the resolved [`Security`] mode for this mailer's host, port, and encryption.
     #[must_use]
     pub fn security(&self) -> Security {
@@ -335,8 +474,10 @@ impl SmtpMailer {
     /// # Errors
     ///
     /// Returns a [`ConfigError`] if any environment variable failed parsing, or if the host is
-    /// empty, the port is `0`, the timeout is zero, a password is set without a username, or
-    /// `ehlo_domain` contains whitespace or control characters.
+    /// empty, the port is `0`, the timeout is zero, a password is set without a username,
+    /// `ehlo_domain` contains whitespace or control characters, `ca_cert_path` cannot be read
+    /// or contains invalid PEM data, `pool_max_connections` is `0`, or `pool_idle_timeout` is
+    /// less than 1 second.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if let Some(error) = &self.invalid {
             return Err(error.clone());
@@ -363,6 +504,20 @@ impl SmtpMailer {
                 return Err(ConfigError::InvalidEhloDomain(domain.to_owned()));
             }
         }
+        if self.pool_max_connections < 1 {
+            return Err(ConfigError::InvalidPoolMaxConnections(
+                self.pool_max_connections.to_string(),
+            ));
+        }
+        if self.pool_idle_timeout < MIN_POOL_IDLE_TIMEOUT {
+            return Err(ConfigError::InvalidPoolIdleTimeout(format!(
+                "{}",
+                self.pool_idle_timeout.as_secs_f64()
+            )));
+        }
+        if let Some(path) = self.ca_cert_path.as_deref() {
+            let _ = load_ca_certificate(path)?;
+        }
         Ok(())
     }
 }
@@ -377,9 +532,101 @@ impl fmt::Debug for SmtpMailer {
             .field("encryption", &self.encryption)
             .field("timeout", &self.timeout)
             .field("ehlo_domain", &self.ehlo_domain)
+            .field("ca_cert_path", &self.ca_cert_path)
+            .field("pool_max_connections", &self.pool_max_connections)
+            .field("pool_idle_timeout", &self.pool_idle_timeout)
             .field("invalid", &self.invalid)
             .finish()
     }
+}
+
+/// Loads and validates a PEM-encoded CA certificate file for `lettre`'s `rustls` verifier.
+pub(crate) fn load_ca_certificate(path: &Path) -> Result<Certificate, ConfigError> {
+    let pem_bytes = std::fs::read(path).map_err(|error| {
+        ConfigError::InvalidCaCert(format!("could not read `{}`: {error}", path.display()))
+    })?;
+
+    Certificate::from_pem(&pem_bytes).map_err(|error| {
+        ConfigError::InvalidCaCert(format!(
+            "failed to parse PEM certificate in `{}`: {error}",
+            path.display()
+        ))
+    })
+}
+
+struct ParsedDsn {
+    host: String,
+    port: u16,
+    username: Option<String>,
+    password: Option<String>,
+    encryption: Encryption,
+}
+
+fn parse_dsn(raw_url: &str) -> Result<ParsedDsn, ConfigError> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err(ConfigError::InvalidUrl("URL must not be empty".to_owned()));
+    }
+
+    // Never include `raw_url` in error messages because it may contain a password.
+    let parsed = Url::parse(trimmed)
+        .map_err(|_| ConfigError::InvalidUrl("malformed SMTP URL".to_owned()))?;
+
+    let (encryption, default_port) = match parsed.scheme().to_ascii_lowercase().as_str() {
+        "smtp" => (Encryption::Auto, DEFAULT_PORT),
+        "smtps" => (Encryption::ImplicitTls, SMTPS_PORT),
+        other => {
+            return Err(ConfigError::InvalidUrl(format!(
+                "unsupported scheme `{other}`: expected `smtp` or `smtps`"
+            )));
+        }
+    };
+
+    let host = match parsed.host() {
+        Some(Host::Domain(domain)) if !domain.is_empty() => domain.to_owned(),
+        Some(Host::Ipv4(addr)) => addr.to_string(),
+        Some(Host::Ipv6(addr)) => addr.to_string(),
+        _ => return Err(ConfigError::InvalidUrl("missing host".to_owned())),
+    };
+
+    let port = match parsed.port() {
+        Some(0) => {
+            return Err(ConfigError::InvalidUrl(
+                "port must be between 1 and 65535".to_owned(),
+            ));
+        }
+        Some(port) => port,
+        None => default_port,
+    };
+
+    let username = if parsed.username().is_empty() {
+        None
+    } else {
+        let decoded = percent_decode_str(parsed.username())
+            .decode_utf8()
+            .map_err(|_| ConfigError::InvalidUrl("username is not valid UTF-8".to_owned()))?;
+        let trimmed_user = decoded.trim();
+        (!trimmed_user.is_empty()).then(|| trimmed_user.to_owned())
+    };
+
+    let password = match parsed.password() {
+        Some(raw_pass) => {
+            let decoded = percent_decode_str(raw_pass)
+                .decode_utf8()
+                .map_err(|_| ConfigError::InvalidUrl("password is not valid UTF-8".to_owned()))?;
+            // Preserve leading and trailing spaces in decoded passwords.
+            (!decoded.is_empty()).then(|| decoded.into_owned())
+        }
+        None => None,
+    };
+
+    Ok(ParsedDsn {
+        host,
+        port,
+        username,
+        password,
+        encryption,
+    })
 }
 
 fn parse_scheme(value: &str) -> Result<Encryption, ConfigError> {

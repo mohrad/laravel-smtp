@@ -26,6 +26,16 @@ pub enum ConfigError {
     EmptyHost,
     /// `MAIL_EHLO_DOMAIN` (or programmatic EHLO domain) was empty or contained invalid characters.
     InvalidEhloDomain(String),
+    /// `MAIL_URL` was malformed, used an unsupported scheme, or omitted a host.
+    InvalidUrl(String),
+    /// `MAIL_CA_CERT` could not be read or did not contain valid PEM-encoded certificate data.
+    InvalidCaCert(String),
+    /// `MAIL_POOL_MAX_CONNECTIONS` was not an integer `>= 1`, or `0` was configured in code.
+    InvalidPoolMaxConnections(String),
+    /// `MAIL_POOL_IDLE_TIMEOUT` was not a number of seconds `>= 1`, or `< 1s` was set in code.
+    InvalidPoolIdleTimeout(String),
+    /// A round-robin mailer was configured with zero backend mailers.
+    EmptyRoundRobin,
     /// TLS parameters could not be initialized for the configured host.
     Tls(String),
     /// A mailer using the `smtp` driver had settings that were not an [`SmtpMailer`].
@@ -61,6 +71,19 @@ impl fmt::Display for ConfigError {
                 "invalid MAIL_EHLO_DOMAIN `{value}`: expected a non-empty hostname or IP literal \
                  without whitespace or control characters"
             ),
+            Self::InvalidUrl(reason) => write!(f, "invalid MAIL_URL: {reason}"),
+            Self::InvalidCaCert(reason) => write!(f, "invalid MAIL_CA_CERT: {reason}"),
+            Self::InvalidPoolMaxConnections(value) => write!(
+                f,
+                "invalid MAIL_POOL_MAX_CONNECTIONS `{value}`: expected an integer >= 1"
+            ),
+            Self::InvalidPoolIdleTimeout(value) => write!(
+                f,
+                "invalid MAIL_POOL_IDLE_TIMEOUT `{value}`: expected a number of seconds >= 1"
+            ),
+            Self::EmptyRoundRobin => {
+                f.write_str("invalid round-robin mailer: at least one backend mailer is required")
+            }
             Self::Tls(reason) => write!(f, "invalid SMTP TLS configuration: {reason}"),
             Self::InvalidMailerSettings(name) => write!(
                 f,

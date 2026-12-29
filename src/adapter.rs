@@ -5,11 +5,13 @@ use laravel::foundation::ServiceProvider;
 use laravel::mail::{Address, Drivers, Email, MailerDefinition, SentMessage, Transport};
 use laravel::queue::Refused;
 
-use crate::config::{DRIVER, SmtpMailer};
+use crate::config::{DRIVER, ROUND_ROBIN_DRIVER, SmtpMailer};
 use crate::error::{ConfigError, SmtpError};
 use crate::mailer::SmtpTransport;
+use crate::round_robin::{RoundRobinMailer, RoundRobinTransport};
 
-/// Service provider that registers the `smtp` mail driver and a mailer named `smtp`.
+/// Service provider that registers the `smtp` and `smtp-round-robin` mail drivers and a mailer
+/// named `smtp`.
 ///
 /// Register `SmtpServiceProvider` in your application's `src/app.rs`:
 ///
@@ -32,8 +34,9 @@ use crate::mailer::SmtpTransport;
 ///
 /// - Adds a mailer named `smtp` configured via [`SmtpMailer::from_env`], without overriding
 ///   `MAIL_MAILER` (the application's default mailer).
-/// - Registers the `smtp` transport driver lazily so additional named mailers can be added
-///   with [`laravel::config::mail::Mail::add_mailer`] and [`SmtpMailer`].
+/// - Registers the `smtp` and `smtp-round-robin` transport drivers lazily so additional named
+///   mailers can be added with [`laravel::config::mail::Mail::add_mailer`] using [`SmtpMailer`]
+///   or [`RoundRobinMailer`].
 /// - Defers validation until the first send through an SMTP mailer, so applications using
 ///   `MAIL_MAILER=log` locally will not fail at startup if unused `MAIL_*` variables are
 ///   invalid.
@@ -50,7 +53,8 @@ impl ServiceProvider for SmtpServiceProvider {
     }
 }
 
-/// Registers only the `smtp` transport driver without adding a default `smtp` mailer.
+/// Registers only the `smtp` and `smtp-round-robin` transport drivers without adding a default
+/// `smtp` mailer.
 ///
 /// Useful when an application prefers to define all mailers explicitly in `src/config/mail.rs`
 /// or `Application::configure().with_config(...)`.
@@ -59,6 +63,14 @@ pub fn register(drivers: &mut Drivers) {
         let mailer =
             extract_mailer(&definition).map_err(|error| laravel::Error::new(500, error))?;
         SmtpTransport::new(mailer).map_err(|error| laravel::Error::new(500, error))
+    });
+
+    drivers.extend(ROUND_ROBIN_DRIVER, async |_app, definition| {
+        let mailer =
+            extract_round_robin(&definition).map_err(|error| laravel::Error::new(500, error))?;
+        mailer
+            .build_transport()
+            .map_err(|error| laravel::Error::new(500, error))
     });
 }
 
@@ -76,6 +88,14 @@ impl SmtpMailer {
 impl From<SmtpMailer> for MailerConfig {
     fn from(mailer: SmtpMailer) -> Self {
         MailerConfig::custom(DRIVER).settings(mailer).into()
+    }
+}
+
+impl From<RoundRobinMailer> for MailerConfig {
+    fn from(mailer: RoundRobinMailer) -> Self {
+        MailerConfig::custom(ROUND_ROBIN_DRIVER)
+            .settings(mailer)
+            .into()
     }
 }
 
@@ -99,6 +119,12 @@ impl Transport for SmtpTransport {
     }
 }
 
+impl Transport for RoundRobinTransport {
+    async fn send(&self, email: &Email) -> laravel::Result<SentMessage> {
+        self.next_transport().send(email).await
+    }
+}
+
 fn extract_mailer(definition: &MailerDefinition) -> Result<SmtpMailer, ConfigError> {
     if let MailerConfig::Custom(CustomMailer { settings: None, .. }) = definition.config() {
         return Ok(SmtpMailer::default());
@@ -106,6 +132,13 @@ fn extract_mailer(definition: &MailerDefinition) -> Result<SmtpMailer, ConfigErr
 
     definition
         .settings::<SmtpMailer>()
+        .cloned()
+        .map_err(|_| ConfigError::InvalidMailerSettings(definition.name().to_owned()))
+}
+
+fn extract_round_robin(definition: &MailerDefinition) -> Result<RoundRobinMailer, ConfigError> {
+    definition
+        .settings::<RoundRobinMailer>()
         .cloned()
         .map_err(|_| ConfigError::InvalidMailerSettings(definition.name().to_owned()))
 }

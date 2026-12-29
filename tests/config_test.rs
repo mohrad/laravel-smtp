@@ -1,11 +1,13 @@
 #![allow(missing_docs)]
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use laravel::config::Env;
 use laravel_smtp::{
-    ConfigError, DEFAULT_HOST, DEFAULT_PORT, DEFAULT_TIMEOUT, Encryption, Security, SmtpMailer,
+    ConfigError, DEFAULT_HOST, DEFAULT_POOL_IDLE_TIMEOUT, DEFAULT_POOL_MAX_CONNECTIONS,
+    DEFAULT_PORT, DEFAULT_TIMEOUT, Encryption, RoundRobinMailer, Security, SmtpMailer,
 };
 
 fn mailer_from(pairs: &[(&str, &str)]) -> SmtpMailer {
@@ -26,6 +28,9 @@ fn defaults_match_laravel_conventions() {
     assert_eq!(mailer.encryption, Encryption::Auto);
     assert_eq!(mailer.timeout, DEFAULT_TIMEOUT);
     assert_eq!(mailer.ehlo_domain, None);
+    assert_eq!(mailer.ca_cert_path, None);
+    assert_eq!(mailer.pool_max_connections, DEFAULT_POOL_MAX_CONNECTIONS);
+    assert_eq!(mailer.pool_idle_timeout, DEFAULT_POOL_IDLE_TIMEOUT);
     assert!(mailer.validate().is_ok());
 }
 
@@ -50,6 +55,9 @@ fn empty_env_values_count_as_unset() {
     assert_eq!(mailer.encryption, Encryption::Auto);
     assert_eq!(mailer.timeout, DEFAULT_TIMEOUT);
     assert_eq!(mailer.ehlo_domain, None);
+    assert_eq!(mailer.ca_cert_path, None);
+    assert_eq!(mailer.pool_max_connections, DEFAULT_POOL_MAX_CONNECTIONS);
+    assert_eq!(mailer.pool_idle_timeout, DEFAULT_POOL_IDLE_TIMEOUT);
     assert!(mailer.validate().is_ok());
 }
 
@@ -336,4 +344,182 @@ fn parses_from_laravel_env() {
     assert_eq!(mailer.timeout, Duration::from_secs(45));
     assert_eq!(mailer.ehlo_domain.as_deref(), Some("acme.test"));
     assert!(mailer.validate().is_ok());
+}
+
+#[test]
+fn parses_mail_url_and_decodes_credentials() {
+    let mailer =
+        SmtpMailer::from_url("smtp://user%40acme.test:%20p%40ss%3Aw0rd%20@smtp.acme.test:2525")
+            .unwrap();
+    assert_eq!(mailer.host, "smtp.acme.test");
+    assert_eq!(mailer.port, 2525);
+    assert_eq!(mailer.username.as_deref(), Some("user@acme.test"));
+    assert_eq!(mailer.password.as_deref(), Some(" p@ss:w0rd "));
+    assert_eq!(mailer.encryption, Encryption::Auto);
+    assert!(!format!("{mailer:?}").contains("p@ss:w0rd"));
+
+    let smtps = SmtpMailer::from_url("smtps://mailer:secret@smtp.acme.test").unwrap();
+    assert_eq!(smtps.host, "smtp.acme.test");
+    assert_eq!(smtps.port, 465);
+    assert_eq!(smtps.encryption, Encryption::ImplicitTls);
+
+    let ipv6 = SmtpMailer::from_url("smtp://[::1]:1025").unwrap();
+    assert_eq!(ipv6.host, "::1");
+    assert_eq!(ipv6.port, 1025);
+    assert_eq!(ipv6.security(), Security::StartTlsIfOffered);
+}
+
+#[test]
+fn explicit_env_vars_override_mail_url_fields() {
+    let mailer = mailer_from(&[
+        ("MAIL_URL", "smtps://dsn-user:dsn-pass@dsn.example.com:465"),
+        ("MAIL_HOST", "override.example.com"),
+        ("MAIL_PORT", "2525"),
+        ("MAIL_USERNAME", "override-user"),
+        ("MAIL_PASSWORD", " override-pass "),
+        ("MAIL_ENCRYPTION", "starttls"),
+    ]);
+
+    assert_eq!(mailer.host, "override.example.com");
+    assert_eq!(mailer.port, 2525);
+    assert_eq!(mailer.username.as_deref(), Some("override-user"));
+    assert_eq!(mailer.password.as_deref(), Some(" override-pass "));
+    assert_eq!(mailer.encryption, Encryption::StartTls);
+    assert!(mailer.validate().is_ok());
+
+    // Empty env values do not clear fields parsed from MAIL_URL.
+    let kept = mailer_from(&[
+        ("MAIL_URL", "smtps://dsn-user:dsn-pass@dsn.example.com:465"),
+        ("MAIL_HOST", "  "),
+        ("MAIL_PORT", ""),
+        ("MAIL_USERNAME", ""),
+        ("MAIL_PASSWORD", ""),
+        ("MAIL_ENCRYPTION", ""),
+        ("MAIL_SCHEME", ""),
+    ]);
+    assert_eq!(kept.host, "dsn.example.com");
+    assert_eq!(kept.port, 465);
+    assert_eq!(kept.username.as_deref(), Some("dsn-user"));
+    assert_eq!(kept.password.as_deref(), Some("dsn-pass"));
+    assert_eq!(kept.encryption, Encryption::ImplicitTls);
+    assert!(kept.validate().is_ok());
+
+    // MAIL_SCHEME=smtp overrides smtps:// from MAIL_URL.
+    let scheme_override = mailer_from(&[
+        ("MAIL_URL", "smtps://dsn.example.com:465"),
+        ("MAIL_SCHEME", "smtp"),
+    ]);
+    assert_eq!(scheme_override.encryption, Encryption::Auto);
+    assert!(scheme_override.validate().is_ok());
+}
+
+#[test]
+fn invalid_mail_url_fails_strictly_without_exposing_password() {
+    let secret = "super-secret-dsn-pass";
+    let bad_urls = [
+        format!("http://user:{secret}@smtp.example.com:587"),
+        format!("not a valid url {secret}"),
+        "smtp://:587".to_owned(),
+        format!("smtp://user:{secret}@smtp.example.com:0"),
+    ];
+
+    for bad in &bad_urls {
+        let direct_err = SmtpMailer::from_url(bad).unwrap_err();
+        assert!(matches!(direct_err, ConfigError::InvalidUrl(_)));
+        assert!(direct_err.to_string().contains("MAIL_URL"));
+        assert!(!direct_err.to_string().contains(secret));
+        assert!(!format!("{direct_err:?}").contains(secret));
+
+        let env_err = mailer_from(&[("MAIL_URL", bad)]).validate().unwrap_err();
+        assert!(matches!(env_err, ConfigError::InvalidUrl(_)));
+        assert!(env_err.to_string().contains("MAIL_URL"));
+        assert!(!env_err.to_string().contains(secret));
+    }
+}
+
+#[test]
+fn mail_ca_cert_errors_name_variable_on_missing_or_invalid_pem() {
+    let missing_path = "/nonexistent/path/to/laravel-smtp-ca.pem";
+    let missing_err = mailer_from(&[("MAIL_CA_CERT", missing_path)])
+        .validate()
+        .unwrap_err();
+    assert!(matches!(missing_err, ConfigError::InvalidCaCert(_)));
+    assert!(missing_err.to_string().contains("MAIL_CA_CERT"));
+
+    let temp_path = std::env::temp_dir().join(format!(
+        "laravel-smtp-invalid-ca-{}.pem",
+        std::process::id()
+    ));
+    std::fs::write(&temp_path, b"not a valid pem certificate").unwrap();
+
+    let invalid_err = SmtpMailer::new("smtp.example.com")
+        .ca_cert_path(PathBuf::from(&temp_path))
+        .validate()
+        .unwrap_err();
+    let _ = std::fs::remove_file(&temp_path);
+
+    assert!(matches!(invalid_err, ConfigError::InvalidCaCert(_)));
+    assert!(invalid_err.to_string().contains("MAIL_CA_CERT"));
+}
+
+#[test]
+fn pool_limits_parse_and_validate_strictly() {
+    let valid = mailer_from(&[
+        ("MAIL_POOL_MAX_CONNECTIONS", "24"),
+        ("MAIL_POOL_IDLE_TIMEOUT", "90"),
+    ]);
+    assert_eq!(valid.pool_max_connections, 24);
+    assert_eq!(valid.pool_idle_timeout, Duration::from_secs(90));
+    assert!(valid.validate().is_ok());
+
+    for bad_max in ["0", "-1", "abc"] {
+        let err = mailer_from(&[("MAIL_POOL_MAX_CONNECTIONS", bad_max)])
+            .validate()
+            .unwrap_err();
+        assert_eq!(
+            err,
+            ConfigError::InvalidPoolMaxConnections(bad_max.to_owned())
+        );
+        assert!(err.to_string().contains("MAIL_POOL_MAX_CONNECTIONS"));
+    }
+
+    for bad_idle in ["0", "0.5", "-10", "abc", "NaN", "inf"] {
+        let err = mailer_from(&[("MAIL_POOL_IDLE_TIMEOUT", bad_idle)])
+            .validate()
+            .unwrap_err();
+        assert_eq!(
+            err,
+            ConfigError::InvalidPoolIdleTimeout(bad_idle.to_owned())
+        );
+        assert!(err.to_string().contains("MAIL_POOL_IDLE_TIMEOUT"));
+    }
+
+    let zero_max = SmtpMailer::new("smtp.example.com")
+        .pool_max_connections(0)
+        .validate()
+        .unwrap_err();
+    assert!(matches!(
+        zero_max,
+        ConfigError::InvalidPoolMaxConnections(_)
+    ));
+
+    let short_idle = SmtpMailer::new("smtp.example.com")
+        .pool_idle_timeout(Duration::from_millis(500))
+        .validate()
+        .unwrap_err();
+    assert!(matches!(short_idle, ConfigError::InvalidPoolIdleTimeout(_)));
+
+    let overridden = mailer_from(&[
+        ("MAIL_POOL_MAX_CONNECTIONS", "0"),
+        ("MAIL_POOL_IDLE_TIMEOUT", "0"),
+    ])
+    .pool_max_connections(4)
+    .pool_idle_timeout(Duration::from_secs(15));
+    assert!(overridden.validate().is_ok());
+}
+
+#[test]
+fn empty_round_robin_mailer_fails_validation() {
+    let err = RoundRobinMailer::new([]).validate().unwrap_err();
+    assert_eq!(err, ConfigError::EmptyRoundRobin);
 }

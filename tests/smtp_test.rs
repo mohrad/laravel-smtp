@@ -8,8 +8,8 @@ use laravel::Application;
 use laravel::mail::{self, Message};
 use laravel::queue::Refused;
 use laravel_smtp::{
-    ConfigError, Encryption, SmtpError, SmtpErrorKind, SmtpMailer, SmtpServiceProvider,
-    SmtpTransport,
+    ConfigError, Encryption, RoundRobinMailer, RoundRobinTransport, SmtpError, SmtpErrorKind,
+    SmtpMailer, SmtpServiceProvider, SmtpTransport,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -611,6 +611,130 @@ fn dropping_transport_after_tokio_runtime_shutdown_does_not_panic() {
     drop(rt);
     // Dropping outside any Tokio runtime must not panic.
     drop(transport);
+}
+
+#[tokio::test]
+async fn round_robin_mailer_alternates_across_mock_servers() {
+    let server_a = MockSmtpServer::start(MockBehavior::default()).await;
+    let server_b = MockSmtpServer::start(MockBehavior::default()).await;
+
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(SmtpServiceProvider);
+        })
+        .with_config(move |config, _| {
+            config.mail.add_mailer(
+                "round-robin",
+                RoundRobinMailer::new([
+                    SmtpMailer::new("127.0.0.1")
+                        .port(server_a.port)
+                        .encryption(Encryption::None),
+                    SmtpMailer::new("127.0.0.1")
+                        .port(server_b.port)
+                        .encryption(Encryption::None),
+                ]),
+            );
+        })
+        .create();
+
+    app.scope(async || {
+        for idx in 1..=4 {
+            mail::mailer("round-robin")
+                .to(format!("user{idx}@example.com"))
+                .send(
+                    Message::new()
+                        .subject(format!("Msg {idx}"))
+                        .text(format!("Body {idx}")),
+                )
+                .await?;
+        }
+        Ok::<(), laravel::Error>(())
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(
+        server_a.snapshot().rcpt_to,
+        vec!["<user1@example.com>", "<user3@example.com>"]
+    );
+    assert_eq!(
+        server_b.snapshot().rcpt_to,
+        vec!["<user2@example.com>", "<user4@example.com>"]
+    );
+}
+
+#[tokio::test]
+async fn round_robin_transport_alternates_raw_sends() {
+    let server_a = MockSmtpServer::start(MockBehavior::default()).await;
+    let server_b = MockSmtpServer::start(MockBehavior::default()).await;
+
+    let transport = RoundRobinTransport::from_mailers([
+        SmtpMailer::new("127.0.0.1")
+            .port(server_a.port)
+            .encryption(Encryption::None)
+            .pool_max_connections(2)
+            .pool_idle_timeout(Duration::from_secs(30)),
+        SmtpMailer::new("127.0.0.1")
+            .port(server_b.port)
+            .encryption(Encryption::None)
+            .pool_max_connections(2)
+            .pool_idle_timeout(Duration::from_secs(30)),
+    ])
+    .unwrap();
+
+    for idx in 1..=3 {
+        let rcpt = format!("raw{idx}@example.com");
+        transport
+            .send_raw(
+                "sender@example.com",
+                &[rcpt.as_str()],
+                b"Subject: Hi\r\n\r\nHi",
+            )
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(
+        server_a.snapshot().rcpt_to,
+        vec!["<raw1@example.com>", "<raw3@example.com>"]
+    );
+    assert_eq!(server_b.snapshot().rcpt_to, vec!["<raw2@example.com>"]);
+}
+
+#[tokio::test]
+async fn mail_url_env_sends_with_decoded_credentials() {
+    let server = MockSmtpServer::start(MockBehavior {
+        capabilities: vec!["AUTH PLAIN".to_owned()],
+        ..MockBehavior::default()
+    })
+    .await;
+    let dsn = format!(
+        "smtp://alice%40acme.test:secret%20pass@127.0.0.1:{}",
+        server.port
+    );
+
+    let app = app_with_envs([("MAIL_MAILER", "smtp"), ("MAIL_URL", &dsn)]);
+
+    app.scope(async || {
+        mail::to("bob@example.com")
+            .send(
+                Message::new()
+                    .subject("Via DSN")
+                    .text("Sent using MAIL_URL"),
+            )
+            .await
+    })
+    .await
+    .unwrap();
+
+    let recorded = server.snapshot();
+    assert_eq!(recorded.rcpt_to, vec!["<bob@example.com>"]);
+    assert_eq!(recorded.auth_plain.len(), 1);
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(&recorded.auth_plain[0])
+        .unwrap();
+    assert_eq!(decoded, b"\0alice@acme.test\0secret pass");
 }
 
 #[tokio::test]

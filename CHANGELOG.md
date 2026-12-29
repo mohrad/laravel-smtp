@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-29
+
+### Added
+
+- `MAIL_URL` DSN parsing (`smtp://` and `smtps://`) with URL-decoded credentials (preserving password whitespace), strict `ConfigError::InvalidUrl` validation without leaking passwords, explicit `MAIL_*` env precedence overrides, and programmatic `SmtpMailer::from_url(&str)`.
+- Custom private CA root certificate support via `MAIL_CA_CERT` and `SmtpMailer::ca_cert_path`, appending PEM root certificates into `lettre`'s `rustls` verifier alongside system/webpki roots without disabling peer verification.
+- Configurable connection pool limits via `MAIL_POOL_MAX_CONNECTIONS` (default `10`, `>= 1`), `MAIL_POOL_IDLE_TIMEOUT` (default `60s`, `>= 1s`), and `SmtpMailer::pool_max_connections` / `SmtpMailer::pool_idle_timeout` wired to `lettre::transport::smtp::PoolConfig`.
+- `RoundRobinMailer` and `RoundRobinTransport` (`smtp-round-robin` driver) distributing sends across multiple SMTP backends in order via `AtomicUsize`, with integration tests against two in-process mock SMTP servers.
+
 ## [0.1.0] - 2026-12-29
 
 ### Added

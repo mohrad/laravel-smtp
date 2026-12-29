@@ -1,9 +1,9 @@
 [package]
 name = "laravel-smtp"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.99"
-description = "smtp.rs — an SMTP mail transport for Laravel Rust (0.6 and 0.7) built on lettre."
+description = "An SMTP mail transport for Laravel Rust (0.6 and 0.7) built on lettre."
 readme = "README.md"
 license = "MIT"
 repository = "https://github.com/your-org/laravel-smtp"
@@ -31,7 +31,9 @@ lettre = { version = "0.11", default-features = false, features = [
     "tokio1",
     "tokio1-rustls-tls",
 ] }
+percent-encoding = "2"
 tokio = { version = "1", default-features = false, features = ["rt", "time"] }
+url = "2"
 
 [dev-dependencies]
 base64 = "0.23"

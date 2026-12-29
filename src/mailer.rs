@@ -5,13 +5,13 @@ use std::str::FromStr;
 use std::sync::RwLock;
 
 use lettre::address::Envelope;
-use lettre::transport::smtp::AsyncSmtpTransportBuilder;
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::transport::smtp::client::{Tls, TlsParameters};
 use lettre::transport::smtp::extension::ClientId;
+use lettre::transport::smtp::{AsyncSmtpTransportBuilder, PoolConfig};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
 
-use crate::config::{CONNECT_TIMEOUT, Security, SmtpMailer};
+use crate::config::{CONNECT_TIMEOUT, Security, SmtpMailer, load_ca_certificate};
 use crate::error::{ConfigError, SmtpError, classify_lettre, invalid_message, timed_out};
 
 /// Framework-agnostic asynchronous SMTP transport backed by `lettre` (`Tokio1` + `rustls`).
@@ -40,9 +40,14 @@ impl SmtpTransport {
     pub fn new(mailer: SmtpMailer) -> Result<Self, ConfigError> {
         mailer.validate()?;
 
+        let pool_config = PoolConfig::new()
+            .max_size(mailer.pool_max_connections)
+            .idle_timeout(mailer.pool_idle_timeout);
+
         let mut builder = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&mailer.host)
             .port(mailer.port)
-            .timeout(Some(mailer.timeout.min(CONNECT_TIMEOUT)));
+            .timeout(Some(mailer.timeout.min(CONNECT_TIMEOUT)))
+            .pool_config(pool_config);
 
         if let Some(domain) = mailer.ehlo_domain.as_deref() {
             builder = builder.hello_name(build_client_id(domain)?);
@@ -55,8 +60,14 @@ impl SmtpTransport {
             ));
         }
 
-        let tls_params = || {
-            TlsParameters::new(mailer.host.clone())
+        let tls_params = || -> Result<TlsParameters, ConfigError> {
+            let mut tls_builder = TlsParameters::builder(mailer.host.clone());
+            if let Some(ca_path) = mailer.ca_cert_path.as_deref() {
+                let cert = load_ca_certificate(ca_path)?;
+                tls_builder = tls_builder.add_root_certificate(cert);
+            }
+            tls_builder
+                .build_rustls()
                 .map_err(|error| ConfigError::Tls(error.to_string()))
         };
 
