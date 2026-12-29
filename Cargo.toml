@@ -1,0 +1,54 @@
+[package]
+name = "laravel-smtp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "smtp.rs — an SMTP mail transport for Laravel Rust (0.6 and 0.7) built on lettre."
+readme = "README.md"
+license = "MIT"
+repository = "https://github.com/your-org/laravel-smtp"
+keywords = ["laravel", "smtp", "mail", "email"]
+categories = ["email", "web-programming"]
+include = [
+    "/src",
+    "/tests",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE-MIT",
+]
+
+[lib]
+name = "laravel_smtp"
+path = "src/lib.rs"
+
+[dependencies]
+idna = "1"
+laravel = { package = "laravel-rust", version = ">=0.6, <0.8", default-features = false }
+lettre = { version = "0.11", default-features = false, features = [
+    "hostname",
+    "pool",
+    "smtp-transport",
+    "tokio1",
+    "tokio1-rustls-tls",
+] }
+tokio = { version = "1", default-features = false, features = ["rt", "time"] }
+
+[dev-dependencies]
+base64 = "0.23"
+tokio = { version = "1", features = [
+    "io-util",
+    "macros",
+    "net",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }

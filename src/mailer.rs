@@ -1,0 +1,249 @@
+use std::collections::HashSet;
+use std::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::str::FromStr;
+use std::sync::RwLock;
+
+use lettre::address::Envelope;
+use lettre::transport::smtp::AsyncSmtpTransportBuilder;
+use lettre::transport::smtp::authentication::Credentials;
+use lettre::transport::smtp::client::{Tls, TlsParameters};
+use lettre::transport::smtp::extension::ClientId;
+use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
+
+use crate::config::{CONNECT_TIMEOUT, Security, SmtpMailer};
+use crate::error::{ConfigError, SmtpError, classify_lettre, invalid_message, timed_out};
+
+/// Framework-agnostic asynchronous SMTP transport backed by `lettre` (`Tokio1` + `rustls`).
+///
+/// Each `SmtpTransport` owns a reusable connection pool. When a send times out or its future is
+/// cancelled mid-flight, the transport automatically rotates to a fresh connection pool so an
+/// out-of-sync SMTP connection is never reused.
+///
+/// Dropping the transport after the Tokio runtime has stopped is safe and will not panic.
+pub struct SmtpTransport {
+    builder: AsyncSmtpTransportBuilder,
+    pool: RwLock<GuardedPool>,
+    mailer: SmtpMailer,
+}
+
+impl SmtpTransport {
+    /// Constructs a new transport from a validated [`SmtpMailer`] configuration.
+    ///
+    /// Must be called inside an active Tokio runtime because `lettre`'s connection pool spawns
+    /// a background management task.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError`] if the mailer configuration fails validation or TLS parameters
+    /// cannot be created for the configured host.
+    pub fn new(mailer: SmtpMailer) -> Result<Self, ConfigError> {
+        mailer.validate()?;
+
+        let mut builder = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&mailer.host)
+            .port(mailer.port)
+            .timeout(Some(mailer.timeout.min(CONNECT_TIMEOUT)));
+
+        if let Some(domain) = mailer.ehlo_domain.as_deref() {
+            builder = builder.hello_name(build_client_id(domain)?);
+        }
+
+        if let Some(username) = mailer.username.as_deref() {
+            builder = builder.credentials(Credentials::new(
+                username.to_owned(),
+                mailer.password.clone().unwrap_or_default(),
+            ));
+        }
+
+        let tls_params = || {
+            TlsParameters::new(mailer.host.clone())
+                .map_err(|error| ConfigError::Tls(error.to_string()))
+        };
+
+        builder = match mailer.security() {
+            Security::Tls => builder.tls(Tls::Wrapper(tls_params()?)),
+            Security::StartTlsRequired => builder.tls(Tls::Required(tls_params()?)),
+            Security::StartTlsIfOffered => builder.tls(Tls::Opportunistic(tls_params()?)),
+            Security::Plaintext => builder.tls(Tls::None),
+        };
+
+        let client = builder.clone().build();
+        Ok(Self {
+            builder,
+            pool: RwLock::new(GuardedPool::new(client)),
+            mailer,
+        })
+    }
+
+    /// Returns the configuration used to build this transport.
+    #[must_use]
+    pub const fn mailer(&self) -> &SmtpMailer {
+        &self.mailer
+    }
+
+    /// Sends a pre-rendered MIME message to the given envelope sender and recipients.
+    ///
+    /// Recipients are deduplicated case-insensitively and internationalized domains are
+    /// converted to ASCII (Punycode) via IDNA. The configured [`SmtpMailer::timeout`] is
+    /// enforced across the entire send operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SmtpError`] if the envelope is invalid, the timeout elapses, or the SMTP
+    /// server rejects or fails to accept the message.
+    pub async fn send_raw(
+        &self,
+        sender: &str,
+        recipients: &[&str],
+        raw_mime: &[u8],
+    ) -> Result<(), SmtpError> {
+        let envelope = build_envelope(sender, recipients)?;
+
+        let reset_guard = PoolResetGuard::arm(self);
+        let client = self.client();
+        let send_future = client.send_raw(&envelope, raw_mime);
+
+        match tokio::time::timeout(self.mailer.timeout, send_future).await {
+            Ok(Ok(_response)) => {
+                reset_guard.disarm();
+                Ok(())
+            }
+            Ok(Err(error)) => {
+                reset_guard.disarm();
+                Err(classify_lettre(&error, &self.mailer))
+            }
+            Err(_elapsed) => Err(timed_out(&self.mailer)),
+        }
+    }
+
+    fn client(&self) -> AsyncSmtpTransport<Tokio1Executor> {
+        self.pool
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .client()
+    }
+
+    fn rotate_pool(&self) {
+        let mut guard = self
+            .pool
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = GuardedPool::new(self.builder.clone().build());
+    }
+}
+
+impl fmt::Debug for SmtpTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SmtpTransport")
+            .field("mailer", &self.mailer)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Guards `lettre`'s connection pool against panicking when dropped outside a Tokio runtime.
+///
+/// Laravel drops container singletons after the Tokio runtime stops (at CLI exit or server
+/// shutdown). Without this guard, `lettre`'s pool `Drop` calls `tokio::spawn` and panics.
+struct GuardedPool(Option<AsyncSmtpTransport<Tokio1Executor>>);
+
+impl GuardedPool {
+    const fn new(client: AsyncSmtpTransport<Tokio1Executor>) -> Self {
+        Self(Some(client))
+    }
+
+    fn client(&self) -> AsyncSmtpTransport<Tokio1Executor> {
+        self.0.clone().expect("pool is only taken during Drop")
+    }
+}
+
+impl Drop for GuardedPool {
+    fn drop(&mut self) {
+        if let Some(client) = self.0.take() {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                drop(client);
+            } else {
+                // Process is shutting down without a Tokio runtime; OS reclaims sockets.
+                std::mem::forget(client);
+            }
+        }
+    }
+}
+
+/// Rotates the transport's connection pool if a send future is dropped before completing
+/// (such as on timeout or task cancellation).
+struct PoolResetGuard<'a>(Option<&'a SmtpTransport>);
+
+impl<'a> PoolResetGuard<'a> {
+    const fn arm(transport: &'a SmtpTransport) -> Self {
+        Self(Some(transport))
+    }
+
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for PoolResetGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(transport) = self.0
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            transport.rotate_pool();
+        }
+    }
+}
+
+/// Builds a `lettre` SMTP envelope with IDNA ASCII domain conversion and deduplicated recipients.
+fn build_envelope(sender: &str, recipients: &[&str]) -> Result<Envelope, SmtpError> {
+    let from = parse_address(sender)?;
+
+    let mut seen = HashSet::new();
+    let mut to = Vec::with_capacity(recipients.len());
+    for raw in recipients {
+        let addr = parse_address(raw)?;
+        if seen.insert(addr.to_string().to_ascii_lowercase()) {
+            to.push(addr);
+        }
+    }
+
+    Envelope::new(Some(from), to).map_err(|_| invalid_message("message has no recipients"))
+}
+
+fn parse_address(raw: &str) -> Result<lettre::Address, SmtpError> {
+    let (local, domain) = raw.rsplit_once('@').ok_or_else(|| {
+        invalid_message(format!(
+            "`{raw}` is not a valid email address (missing `@`)"
+        ))
+    })?;
+
+    let ascii_domain = idna::domain_to_ascii(domain)
+        .map_err(|error| invalid_message(format!("`{raw}` has an invalid domain ({error})")))?;
+
+    lettre::Address::from_str(&format!("{local}@{ascii_domain}"))
+        .map_err(|error| invalid_message(format!("`{raw}` is not a valid email address ({error})")))
+}
+
+fn build_client_id(domain: &str) -> Result<ClientId, ConfigError> {
+    let trimmed = domain.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(ConfigError::InvalidEhloDomain(domain.to_owned()));
+    }
+
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(trimmed);
+
+    if let Ok(v4) = bare.parse::<Ipv4Addr>() {
+        return Ok(ClientId::Ipv4(v4));
+    }
+    if let Ok(v6) = bare.parse::<Ipv6Addr>() {
+        return Ok(ClientId::Ipv6(v6));
+    }
+
+    Ok(ClientId::Domain(trimmed.to_owned()))
+}
