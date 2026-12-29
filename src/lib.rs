@@ -1,9 +1,16 @@
-//! `laravel-smtp` — an SMTP mail transport for Laravel Rust (`0.6` and `0.7`) built on
-//! [`lettre`].
+//! `laravel-smtp` — an SMTP mail transport for `laravel-rust` (`0.6` and `0.7`) built on
+//! [`lettre`], with no extra Cargo feature flags required.
 //!
-//! # Quickstart
+//! Uses standard Laravel `MAIL_*` environment variables (`MAIL_URL`, `MAIL_HOST`, `MAIL_PORT`,
+//! `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAIL_ENCRYPTION`, `MAIL_SCHEME`, `MAIL_TIMEOUT`,
+//! `MAIL_EHLO_DOMAIN`, `MAIL_ENVELOPE_FROM`, `MAIL_CA_CERT`, `MAIL_POOL_MAX_CONNECTIONS`,
+//! `MAIL_POOL_IDLE_TIMEOUT`) and works out of the box with local Mailpit servers on loopback
+//! hosts.
 //!
-//! Register [`SmtpServiceProvider`] in your Laravel Rust application:
+//! # Quickstart (2 Steps)
+//!
+//! 1. Add the crate: `cargo add laravel-smtp`
+//! 2. Register [`SmtpServiceProvider`] in your application:
 //!
 //! ```no_run
 //! use std::process::ExitCode;
@@ -20,10 +27,8 @@
 //! }
 //! ```
 //!
-//! Configure your `.env` using `MAIL_URL` or standard Laravel mail variables (`MAIL_MAILER=smtp`,
-//! `MAIL_HOST`, `MAIL_PORT`, `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAIL_ENCRYPTION`,
-//! `MAIL_SCHEME`, `MAIL_TIMEOUT`, `MAIL_EHLO_DOMAIN`, `MAIL_CA_CERT`,
-//! `MAIL_POOL_MAX_CONNECTIONS`, `MAIL_POOL_IDLE_TIMEOUT`), then send mail with `laravel::mail`:
+//! Then set `MAIL_MAILER=smtp` and your `MAIL_*` settings (or `MAIL_URL`) in `.env` and send
+//! email through `laravel::mail`:
 //!
 //! ```no_run
 //! use laravel::mail::{self, Message};

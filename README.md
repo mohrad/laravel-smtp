@@ -1,6 +1,6 @@
 # laravel-smtp
 
-A production-ready SMTP mail transport for [Laravel Rust](https://laravel.com/rust) (`0.6` and `0.7`), built on `lettre` (`tokio1` + `rustls`) with a framework-agnostic core.
+A production-ready SMTP mail transport for [`laravel-rust`](https://laravel.com/rust) (`0.6` and `0.7`), built on `lettre` (`tokio1` + `rustls`) with a framework-agnostic core. Configures cleanly via standard `MAIL_*` environment variables, works out of the box with local **Mailpit**, and includes `MAIL_URL` DSN parsing, `MAIL_CA_CERT` private CA roots, connection pool limits, `RoundRobinMailer`, and opt-in `MAIL_ENVELOPE_FROM` / `EnvelopeFrom` return-path support.
 
 *Unofficial community crate — not affiliated with or endorsed by Laravel.*
 
