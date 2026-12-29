@@ -9,9 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Opt-in SMTP envelope sender (`MAIL FROM` / Return-Path) support with zero breaking changes and clear precedence: per-message `EnvelopeFrom` transport option (`smtp.envelope_from`), then mailer default (`MAIL_ENVELOPE_FROM` or `SmtpMailer::envelope_from`), then `email.from()`.
+- Opt-in SMTP envelope sender (`MAIL FROM` / Return-Path) support with zero breaking changes and clear 3-tier precedence: per-message `EnvelopeFrom` transport option (`smtp.envelope_from`), then mailer default (`MAIL_ENVELOPE_FROM` or `SmtpMailer::envelope_from`), then `email.from()`.
 - Strict `ConfigError::InvalidEnvelopeFrom` validation naming `MAIL_ENVELOPE_FROM` for mailer defaults, and non-retryable `SmtpErrorKind::Message` (chaining `laravel::queue::Refused`) for invalid per-message `EnvelopeFrom` addresses.
 - Unit and mock-SMTP integration tests verifying default behavior, `MAIL_ENVELOPE_FROM` / `.envelope_from(...)` overrides with untouched `From:` headers, and per-message `EnvelopeFrom` precedence.
+- Expanded `README.md` and crate-level rustdoc examples for per-message `EnvelopeFrom` usage (without requiring a global `.env` default) and `crates.io` / `docs.rs` discoverability metadata.
+
+### Fixed
+
+- Automatically rotate the connection pool and retry once within the remaining `MAIL_TIMEOUT` budget when a remote SMTP server (such as Mailpit) closes an idle pooled connection, without masking or retrying real `4xx`/`5xx` rejections, timeouts, or TLS errors. Added a mock-SMTP regression test covering back-to-back delivery across closed idle sockets.
 
 ## [0.2.0] - 2026-12-29
 

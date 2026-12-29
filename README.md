@@ -1,6 +1,6 @@
 # laravel-smtp
 
-A production-ready SMTP mail transport for [`laravel-rust`](https://laravel.com/rust) (`0.6` and `0.7`), built on `lettre` (`tokio1` + `rustls`) with a framework-agnostic core. Configures cleanly via standard `MAIL_*` environment variables, works out of the box with local **Mailpit**, and includes `MAIL_URL` DSN parsing, `MAIL_CA_CERT` private CA roots, connection pool limits, `RoundRobinMailer`, and opt-in `MAIL_ENVELOPE_FROM` / `EnvelopeFrom` return-path support.
+A production-ready SMTP mail transport for [`laravel-rust`](https://laravel.com/rust) (`0.6` and `0.7`), built on `lettre` (`tokio1` + `rustls`) with automatic **TLS/STARTTLS**, resilient connection pooling with stale-socket retry, and zero extra feature flags. Configures cleanly via standard Laravel `MAIL_*` environment variables, works out of the box with local **Mailpit**, and supports `MAIL_URL` DSNs, `MAIL_CA_CERT` private CAs, `RoundRobinMailer`, and opt-in `MAIL_ENVELOPE_FROM` / `EnvelopeFrom` (`Return-Path`) overrides.
 
 *Unofficial community crate — not affiliated with or endorsed by Laravel.*
 
@@ -8,7 +8,7 @@ A production-ready SMTP mail transport for [`laravel-rust`](https://laravel.com/
 
 - **Single dependency for `laravel-rust` `0.6` and `0.7`:** Pins `laravel-rust = { version = ">=0.6, <0.8", default-features = false }` so Cargo unifies cleanly with your app's version—no Cargo feature flags, and no unwanted `inertia` or `minijinja` features pulled into your build.
 - **Lazy validation on first send:** `SmtpServiceProvider` registers the `"smtp"` and `"smtp-round-robin"` drivers without altering `MAIL_MAILER`, deferring validation until an SMTP mailer is actually invoked. Local environments running `MAIL_MAILER=log` never fail at boot over unused `MAIL_*` variables.
-- **Runtime-safe `lettre` pooling:** Guards pool `Drop` when container singletons tear down after Tokio shutdown, enforces `MAIL_TIMEOUT` across the entire send operation, rotates the connection pool after a timeout or cancellation to prevent protocol desync, supports custom private CA roots and pool limits, and redacts `MAIL_PASSWORD` from `Debug` output and echoed server errors.
+- **Runtime-safe `lettre` pooling:** Guards pool `Drop` when container singletons tear down after Tokio shutdown, enforces `MAIL_TIMEOUT` across the entire send operation, automatically rotates and retries once when a server closes an idle pooled connection, rotates the pool after a timeout or cancellation to prevent protocol desync, supports custom private CA roots and pool limits, and redacts `MAIL_PASSWORD` from `Debug` output and echoed server errors.
 - **Deterministic test suite:** Ships with an in-process Tokio mock SMTP server covering delivery, `MAIL_URL`, round-robin rotation, IDNA domains, auth, `4xx`/`5xx` classification, timeouts, pool rotation, and shutdown safety, plus an optional `#[ignore]` Mailpit smoke test.
 
 ## Supported Versions
@@ -192,33 +192,43 @@ Then send through the round-robin pool with `mail::mailer("round-robin")`.
 
 ## Envelope Sender (`MAIL FROM` / Return-Path)
 
-By default, the SMTP `MAIL FROM` envelope sender matches `email.from()`. To route bounces (such as VERP or a dedicated return-path domain) without altering the message's `From:` header, configure a mailer default or a per-message `EnvelopeFrom` option:
+The SMTP envelope sender (`MAIL FROM` / `Return-Path`) is resolved using a 3-tier precedence order:
 
-- **Precedence:** `EnvelopeFrom` option > `MAIL_ENVELOPE_FROM` / `.envelope_from(...)` > `email.from()`.
+1. **Per-message override (highest priority):** `.with(EnvelopeFrom("bounce@example.com".into()))`
+2. **Mailer default (optional):** `MAIL_ENVELOPE_FROM=bounces@example.com` in `.env` (or `.envelope_from("...")` on `SmtpMailer`)
+3. **Fallback (default):** when neither is set, `laravel-smtp` uses the message's `From:` header (`email.from()`)
 
-Set a mailer default in `.env` (or with `SmtpMailer::envelope_from("bounces@return.example.com")`):
-
-```ini
-MAIL_ENVELOPE_FROM=bounces@return.example.com
-```
-
-Or override per message using `EnvelopeFrom`:
+You do **not** need to set a global `MAIL_ENVELOPE_FROM` in `.env` to use a custom return path for specific emails (such as VERP bounce routing or billing notifications). Attach `EnvelopeFrom` directly inside the function sending that email:
 
 ```rust
 use laravel::mail::{self, Message};
 use laravel_smtp::EnvelopeFrom;
 
-mail::to("customer@example.com")
-    .send(
-        Message::new()
-            .subject("Invoice #42")
-            .text("Your invoice is ready.")
-            .with(EnvelopeFrom("bounce+inv42@return.example.com".into())),
-    )
-    .await?;
+pub async fn send_invoice(recipient: &str, invoice_id: u64) -> laravel::Result<()> {
+    mail::to(recipient)
+        .send(
+            Message::new()
+                .from("hello@example.com")
+                .subject(format!("Invoice #{invoice_id}"))
+                .text("Your invoice is ready.")
+                .with(EnvelopeFrom("bounces@example.com".into())),
+        )
+        .await?;
+
+    Ok(())
+}
 ```
 
-Invalid mailer defaults fail lazily with `ConfigError::InvalidEnvelopeFrom` (naming `MAIL_ENVELOPE_FROM`); invalid per-message `EnvelopeFrom` addresses fail with `SmtpErrorKind::Message` and chain `laravel::queue::Refused`.
+In this example, the visible `From:` header remains `hello@example.com`, while the SMTP `MAIL FROM` / `Return-Path` is set to `bounces@example.com` **only for that email**. Other emails sent without `EnvelopeFrom` continue using the mailer default or `email.from()`.
+
+If you also want a mailer-wide default in `.env` (or programmatically via `SmtpMailer::envelope_from("bounces@example.com")`):
+
+```ini
+MAIL_ENVELOPE_FROM=bounces@example.com
+```
+
+- **Mailpit & testing note:** `MAIL_ENVELOPE_FROM` is loaded by `SmtpMailer::from_env(env)` (used automatically by `SmtpServiceProvider`'s `"smtp"` mailer). Programmatic builders (`SmtpMailer::new` and `SmtpMailer::from_url`) leave `envelope_from` unset unless you call `.envelope_from(...)` explicitly. In Mailpit, the envelope sender appears in the `Return-Path` header / raw view rather than the inbox `From` column.
+- **Validation:** Invalid mailer defaults fail lazily with `ConfigError::InvalidEnvelopeFrom` (naming `MAIL_ENVELOPE_FROM`); invalid per-message `EnvelopeFrom` addresses fail with `SmtpErrorKind::Message` and chain `laravel::queue::Refused`.
 
 ## Errors and Queue Retries
 

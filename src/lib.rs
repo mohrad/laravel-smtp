@@ -1,11 +1,11 @@
-//! `laravel-smtp` — an SMTP mail transport for `laravel-rust` (`0.6` and `0.7`) built on
-//! [`lettre`], with no extra Cargo feature flags required.
+//! `laravel-smtp` — a production-ready SMTP mail transport for `laravel-rust` (`0.6` and `0.7`)
+//! built on [`lettre`] (`tokio1` + `rustls`), with no extra Cargo feature flags required.
 //!
-//! Uses standard Laravel `MAIL_*` environment variables (`MAIL_URL`, `MAIL_HOST`, `MAIL_PORT`,
-//! `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAIL_ENCRYPTION`, `MAIL_SCHEME`, `MAIL_TIMEOUT`,
-//! `MAIL_EHLO_DOMAIN`, `MAIL_ENVELOPE_FROM`, `MAIL_CA_CERT`, `MAIL_POOL_MAX_CONNECTIONS`,
-//! `MAIL_POOL_IDLE_TIMEOUT`) and works out of the box with local Mailpit servers on loopback
-//! hosts.
+//! Features automatic TLS/STARTTLS, resilient connection pooling with stale-connection retry
+//! and runtime-safe `Drop`, `MAIL_URL` DSN parsing, `MAIL_CA_CERT` private CA roots,
+//! [`RoundRobinMailer`], opt-in `MAIL_ENVELOPE_FROM` / [`EnvelopeFrom`] (`Return-Path`),
+//! `laravel::queue::Refused` classification for `5xx` errors, and zero-config local Mailpit
+//! support on loopback hosts.
 //!
 //! # Quickstart (2 Steps)
 //!
@@ -64,6 +64,41 @@
 //!     ]),
 //! );
 //! ```
+//!
+//! # Envelope Sender (`MAIL FROM` / Return-Path)
+//!
+//! `laravel-smtp` resolves the SMTP envelope sender in 3-tier precedence order:
+//!
+//! 1. **Per-message override:** `.with(EnvelopeFrom("bounce@example.com".into()))`
+//! 2. **Mailer default (optional):** `MAIL_ENVELOPE_FROM` in `.env` (loaded via
+//!    [`SmtpMailer::from_env`]) or [`SmtpMailer::envelope_from`]
+//! 3. **Fallback (default):** the message's `From:` header (`email.from()`)
+//!
+//! Override the `Return-Path` for a single email without setting a global `.env` default (the
+//! visible `From:` header stays unchanged):
+//!
+//! ```no_run
+//! use laravel::mail::{self, Message};
+//! use laravel_smtp::EnvelopeFrom;
+//!
+//! async fn send_invoice(recipient: &str) -> laravel::Result<()> {
+//!     mail::to(recipient)
+//!         .send(
+//!             Message::new()
+//!                 .from("hello@example.com")
+//!                 .subject("Invoice #42")
+//!                 .text("Your invoice is ready.")
+//!                 .with(EnvelopeFrom("bounces@example.com".into())),
+//!         )
+//!         .await?;
+//!
+//!     Ok(())
+//! }
+//! ```
+//!
+//! Note that programmatic builders ([`SmtpMailer::new`] and [`SmtpMailer::from_url`]) do not
+//! read `MAIL_ENVELOPE_FROM` from `.env`—call [`SmtpMailer::envelope_from`] explicitly when
+//! configuring mailers in code.
 //!
 //! # Inspecting SMTP Errors
 //!
