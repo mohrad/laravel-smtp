@@ -15,6 +15,7 @@ A production-ready SMTP mail transport for [Laravel Rust](https://laravel.com/ru
 
 | `laravel-smtp` | `laravel-rust` | Rust MSRV |
 | --- | --- | --- |
+| `0.3.x` | `0.6`, `0.7` | `1.99` |
 | `0.2.x` | `0.6`, `0.7` | `1.99` |
 | `0.1.x` | `0.6`, `0.7` | `1.99` |
 
@@ -78,6 +79,7 @@ mail::to("recipient@example.com")
 | `MAIL_SCHEME` | Fallback scheme (`smtp` or `smtps`) | unset |
 | `MAIL_TIMEOUT` | Full-send deadline in seconds | `120` |
 | `MAIL_EHLO_DOMAIN` | Client identity for `EHLO` | `APP_URL` host or machine hostname |
+| `MAIL_ENVELOPE_FROM` | Default SMTP envelope sender (`MAIL FROM` / Return-Path) | `email.from()` |
 | `MAIL_CA_CERT` | Path to a PEM-encoded CA certificate for private/internal roots (peer verification remains enabled) | unset |
 | `MAIL_POOL_MAX_CONNECTIONS` | Max idle connections kept in the pool (`>= 1`) | `10` |
 | `MAIL_POOL_IDLE_TIMEOUT` | Pool idle timeout in seconds (`>= 1`) | `60` |
@@ -187,6 +189,36 @@ fn mail(env: &Env) -> Mail {
 ```
 
 Then send through the round-robin pool with `mail::mailer("round-robin")`.
+
+## Envelope Sender (`MAIL FROM` / Return-Path)
+
+By default, the SMTP `MAIL FROM` envelope sender matches `email.from()`. To route bounces (such as VERP or a dedicated return-path domain) without altering the message's `From:` header, configure a mailer default or a per-message `EnvelopeFrom` option:
+
+- **Precedence:** `EnvelopeFrom` option > `MAIL_ENVELOPE_FROM` / `.envelope_from(...)` > `email.from()`.
+
+Set a mailer default in `.env` (or with `SmtpMailer::envelope_from("bounces@return.example.com")`):
+
+```ini
+MAIL_ENVELOPE_FROM=bounces@return.example.com
+```
+
+Or override per message using `EnvelopeFrom`:
+
+```rust
+use laravel::mail::{self, Message};
+use laravel_smtp::EnvelopeFrom;
+
+mail::to("customer@example.com")
+    .send(
+        Message::new()
+            .subject("Invoice #42")
+            .text("Your invoice is ready.")
+            .with(EnvelopeFrom("bounce+inv42@return.example.com".into())),
+    )
+    .await?;
+```
+
+Invalid mailer defaults fail lazily with `ConfigError::InvalidEnvelopeFrom` (naming `MAIL_ENVELOPE_FROM`); invalid per-message `EnvelopeFrom` addresses fail with `SmtpErrorKind::Message` and chain `laravel::queue::Refused`.
 
 ## Errors and Queue Retries
 

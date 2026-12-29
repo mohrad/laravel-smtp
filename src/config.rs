@@ -152,6 +152,7 @@ impl FromStr for Encryption {
 /// | Encryption | `MAIL_ENCRYPTION`, `MAIL_SCHEME` | automatic |
 /// | Timeout | `MAIL_TIMEOUT` (seconds) | `120` |
 /// | EHLO domain | `MAIL_EHLO_DOMAIN` (fallback: `APP_URL` host) | machine hostname |
+/// | Envelope sender | `MAIL_ENVELOPE_FROM` (`MAIL FROM` / Return-Path) | `email.from()` |
 /// | Private CA cert | `MAIL_CA_CERT` (PEM file path) | none |
 /// | Pool max connections | `MAIL_POOL_MAX_CONNECTIONS` | `10` |
 /// | Pool idle timeout | `MAIL_POOL_IDLE_TIMEOUT` (seconds) | `60` |
@@ -199,6 +200,9 @@ pub struct SmtpMailer {
     pub timeout: Duration,
     /// Optional client identity sent in the SMTP `EHLO` command.
     pub ehlo_domain: Option<String>,
+    /// Optional default SMTP envelope sender (`MAIL FROM` / Return-Path), overriding
+    /// `email.from()` while leaving the `From:` header unchanged.
+    pub envelope_from: Option<String>,
     /// Optional path to a PEM-encoded custom CA root certificate file.
     pub ca_cert_path: Option<PathBuf>,
     /// Maximum number of idle connections kept in the connection pool (must be `>= 1`).
@@ -228,6 +232,7 @@ impl SmtpMailer {
             encryption: Encryption::Auto,
             timeout: DEFAULT_TIMEOUT,
             ehlo_domain: None,
+            envelope_from: None,
             ca_cert_path: None,
             pool_max_connections: DEFAULT_POOL_MAX_CONNECTIONS,
             pool_idle_timeout: DEFAULT_POOL_IDLE_TIMEOUT,
@@ -341,6 +346,8 @@ impl SmtpMailer {
             read_trimmed(&lookup, "APP_URL").and_then(|url| extract_app_url_host(&url))
         });
 
+        mailer.envelope_from = read_trimmed(&lookup, "MAIL_ENVELOPE_FROM");
+
         mailer.ca_cert_path = read_trimmed(&lookup, "MAIL_CA_CERT").map(PathBuf::from);
 
         if let Some(raw_max) = read_trimmed(&lookup, "MAIL_POOL_MAX_CONNECTIONS") {
@@ -429,6 +436,19 @@ impl SmtpMailer {
         self
     }
 
+    /// Sets the default SMTP envelope sender (`MAIL FROM` / Return-Path) for this mailer.
+    ///
+    /// Overrides `email.from()` at the SMTP envelope layer while leaving the message's `From:`
+    /// header untouched. Can still be overridden per message via [`crate::EnvelopeFrom`].
+    #[must_use]
+    pub fn envelope_from(mut self, address: impl Into<String>) -> Self {
+        self.envelope_from = Some(address.into());
+        if matches!(self.invalid, Some(ConfigError::InvalidEnvelopeFrom(_))) {
+            self.invalid = None;
+        }
+        self
+    }
+
     /// Sets a path to a PEM-encoded custom CA root certificate file trusted alongside the
     /// default system/webpki roots.
     #[must_use]
@@ -504,6 +524,10 @@ impl SmtpMailer {
                 return Err(ConfigError::InvalidEhloDomain(domain.to_owned()));
             }
         }
+        if let Some(envelope_from) = self.envelope_from.as_deref() {
+            parse_smtp_address(envelope_from)
+                .map_err(|_| ConfigError::InvalidEnvelopeFrom(envelope_from.to_owned()))?;
+        }
         if self.pool_max_connections < 1 {
             return Err(ConfigError::InvalidPoolMaxConnections(
                 self.pool_max_connections.to_string(),
@@ -532,12 +556,27 @@ impl fmt::Debug for SmtpMailer {
             .field("encryption", &self.encryption)
             .field("timeout", &self.timeout)
             .field("ehlo_domain", &self.ehlo_domain)
+            .field("envelope_from", &self.envelope_from)
             .field("ca_cert_path", &self.ca_cert_path)
             .field("pool_max_connections", &self.pool_max_connections)
             .field("pool_idle_timeout", &self.pool_idle_timeout)
             .field("invalid", &self.invalid)
             .finish()
     }
+}
+
+/// Parses and validates an SMTP address, converting internationalized domains to ASCII
+/// (Punycode) via IDNA.
+pub(crate) fn parse_smtp_address(raw: &str) -> Result<lettre::Address, String> {
+    let (local, domain) = raw
+        .rsplit_once('@')
+        .ok_or_else(|| format!("`{raw}` is not a valid email address (missing `@`)"))?;
+
+    let ascii_domain = idna::domain_to_ascii(domain)
+        .map_err(|error| format!("`{raw}` has an invalid domain ({error})"))?;
+
+    lettre::Address::from_str(&format!("{local}@{ascii_domain}"))
+        .map_err(|error| format!("`{raw}` is not a valid email address ({error})"))
 }
 
 /// Loads and validates a PEM-encoded CA certificate file for `lettre`'s `rustls` verifier.

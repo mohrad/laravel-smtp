@@ -28,6 +28,7 @@ fn defaults_match_laravel_conventions() {
     assert_eq!(mailer.encryption, Encryption::Auto);
     assert_eq!(mailer.timeout, DEFAULT_TIMEOUT);
     assert_eq!(mailer.ehlo_domain, None);
+    assert_eq!(mailer.envelope_from, None);
     assert_eq!(mailer.ca_cert_path, None);
     assert_eq!(mailer.pool_max_connections, DEFAULT_POOL_MAX_CONNECTIONS);
     assert_eq!(mailer.pool_idle_timeout, DEFAULT_POOL_IDLE_TIMEOUT);
@@ -55,6 +56,7 @@ fn empty_env_values_count_as_unset() {
     assert_eq!(mailer.encryption, Encryption::Auto);
     assert_eq!(mailer.timeout, DEFAULT_TIMEOUT);
     assert_eq!(mailer.ehlo_domain, None);
+    assert_eq!(mailer.envelope_from, None);
     assert_eq!(mailer.ca_cert_path, None);
     assert_eq!(mailer.pool_max_connections, DEFAULT_POOL_MAX_CONNECTIONS);
     assert_eq!(mailer.pool_idle_timeout, DEFAULT_POOL_IDLE_TIMEOUT);
@@ -522,4 +524,45 @@ fn pool_limits_parse_and_validate_strictly() {
 fn empty_round_robin_mailer_fails_validation() {
     let err = RoundRobinMailer::new([]).validate().unwrap_err();
     assert_eq!(err, ConfigError::EmptyRoundRobin);
+}
+
+#[test]
+fn mail_envelope_from_parses_and_validates() {
+    // Unset and empty count as None
+    assert_eq!(mailer_from(&[]).envelope_from, None);
+    assert_eq!(
+        mailer_from(&[("MAIL_ENVELOPE_FROM", "   ")]).envelope_from,
+        None
+    );
+
+    // Valid address (including IDNA domain)
+    let valid = mailer_from(&[("MAIL_ENVELOPE_FROM", "  bounces@acme.test  ")]);
+    assert_eq!(valid.envelope_from.as_deref(), Some("bounces@acme.test"));
+    assert!(valid.validate().is_ok());
+
+    let idna_valid = SmtpMailer::new("smtp.acme.test").envelope_from("bounces@bücher.example");
+    assert!(idna_valid.validate().is_ok());
+
+    // Invalid address fails with ConfigError naming MAIL_ENVELOPE_FROM
+    for bad in [
+        "not-an-email",
+        "missing-domain@",
+        "@missing-local",
+        "a b@example.com",
+    ] {
+        let err = mailer_from(&[("MAIL_ENVELOPE_FROM", bad)])
+            .validate()
+            .unwrap_err();
+        assert_eq!(err, ConfigError::InvalidEnvelopeFrom(bad.to_owned()));
+        assert!(err.to_string().contains("MAIL_ENVELOPE_FROM"));
+
+        let builder_err = SmtpMailer::new("smtp.acme.test")
+            .envelope_from(bad)
+            .validate()
+            .unwrap_err();
+        assert_eq!(
+            builder_err,
+            ConfigError::InvalidEnvelopeFrom(bad.to_owned())
+        );
+    }
 }

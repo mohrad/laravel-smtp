@@ -1,6 +1,6 @@
 [package]
 name = "laravel-smtp"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.99"
 description = "An SMTP mail transport for Laravel Rust (0.6 and 0.7) built on lettre."
@@ -32,6 +32,7 @@ lettre = { version = "0.11", default-features = false, features = [
     "tokio1-rustls-tls",
 ] }
 percent-encoding = "2"
+serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", default-features = false, features = ["rt", "time"] }
 url = "2"
 

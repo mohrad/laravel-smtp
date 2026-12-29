@@ -26,6 +26,8 @@ pub enum ConfigError {
     EmptyHost,
     /// `MAIL_EHLO_DOMAIN` (or programmatic EHLO domain) was empty or contained invalid characters.
     InvalidEhloDomain(String),
+    /// `MAIL_ENVELOPE_FROM` (or programmatic envelope sender) was not a valid email address.
+    InvalidEnvelopeFrom(String),
     /// `MAIL_URL` was malformed, used an unsupported scheme, or omitted a host.
     InvalidUrl(String),
     /// `MAIL_CA_CERT` could not be read or did not contain valid PEM-encoded certificate data.
@@ -70,6 +72,10 @@ impl fmt::Display for ConfigError {
                 f,
                 "invalid MAIL_EHLO_DOMAIN `{value}`: expected a non-empty hostname or IP literal \
                  without whitespace or control characters"
+            ),
+            Self::InvalidEnvelopeFrom(value) => write!(
+                f,
+                "invalid MAIL_ENVELOPE_FROM `{value}`: expected a valid email address"
             ),
             Self::InvalidUrl(reason) => write!(f, "invalid MAIL_URL: {reason}"),
             Self::InvalidCaCert(reason) => write!(f, "invalid MAIL_CA_CERT: {reason}"),

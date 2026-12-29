@@ -2,13 +2,52 @@ use laravel::config::mail::{CustomMailer, MailerConfig};
 use laravel::config::{Config, Env};
 use laravel::container::Registrar;
 use laravel::foundation::ServiceProvider;
-use laravel::mail::{Address, Drivers, Email, MailerDefinition, SentMessage, Transport};
+use laravel::mail::{
+    Address, Drivers, Email, MailerDefinition, SentMessage, Transport, TransportOption,
+};
 use laravel::queue::Refused;
+use serde::{Deserialize, Serialize};
 
 use crate::config::{DRIVER, ROUND_ROBIN_DRIVER, SmtpMailer};
 use crate::error::{ConfigError, SmtpError};
 use crate::mailer::SmtpTransport;
 use crate::round_robin::{RoundRobinMailer, RoundRobinTransport};
+
+/// Per-message transport option overriding the SMTP envelope sender (`MAIL FROM` / Return-Path)
+/// without modifying the message's `From:` header.
+///
+/// Useful for VERP bounce routing or dedicated return-path domains. Attach it with
+/// [`laravel::mail::Message::with`]:
+///
+/// ```
+/// use laravel::mail::Message;
+/// use laravel_smtp::EnvelopeFrom;
+///
+/// let message = Message::new()
+///     .subject("Invoice #42")
+///     .text("Your invoice is ready.")
+///     .with(EnvelopeFrom("bounces+inv42@example.com".into()));
+/// ```
+///
+/// Precedence for resolving the SMTP `MAIL FROM` address:
+///
+/// 1. Per-message [`EnvelopeFrom`] option
+/// 2. Mailer default (`MAIL_ENVELOPE_FROM` or [`SmtpMailer::envelope_from`])
+/// 3. `email.from()` (default)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvelopeFrom(pub String);
+
+impl EnvelopeFrom {
+    /// Creates a new [`EnvelopeFrom`] transport option from an email address.
+    #[must_use]
+    pub fn new(address: impl Into<String>) -> Self {
+        Self(address.into())
+    }
+}
+
+impl TransportOption for EnvelopeFrom {
+    const NAME: &'static str = "smtp.envelope_from";
+}
 
 /// Service provider that registers the `smtp` and `smtp-round-robin` mail drivers and a mailer
 /// named `smtp`.
@@ -109,9 +148,16 @@ impl Transport for SmtpTransport {
             .map(Address::email)
             .collect();
 
+        let per_message_sender = email.option::<EnvelopeFrom>()?;
+        let sender = per_message_sender
+            .as_ref()
+            .map(|opt| opt.0.as_str())
+            .or(self.mailer().envelope_from.as_deref())
+            .unwrap_or_else(|| email.from().email());
+
         let raw_mime = email.to_mime().await?;
 
-        self.send_raw(email.from().email(), &recipients, &raw_mime)
+        self.send_raw(sender, &recipients, &raw_mime)
             .await
             .map_err(into_laravel_error)?;
 

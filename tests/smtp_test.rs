@@ -8,8 +8,8 @@ use laravel::Application;
 use laravel::mail::{self, Message};
 use laravel::queue::Refused;
 use laravel_smtp::{
-    ConfigError, Encryption, RoundRobinMailer, RoundRobinTransport, SmtpError, SmtpErrorKind,
-    SmtpMailer, SmtpServiceProvider, SmtpTransport,
+    ConfigError, Encryption, EnvelopeFrom, RoundRobinMailer, RoundRobinTransport, SmtpError,
+    SmtpErrorKind, SmtpMailer, SmtpServiceProvider, SmtpTransport,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -735,6 +735,141 @@ async fn mail_url_env_sends_with_decoded_credentials() {
         .decode(&recorded.auth_plain[0])
         .unwrap();
     assert_eq!(decoded, b"\0alice@acme.test\0secret pass");
+}
+
+#[tokio::test]
+async fn envelope_from_precedence_overrides_mail_from_without_changing_from_header() {
+    let server = MockSmtpServer::start(MockBehavior::default()).await;
+    let port = server.port.to_string();
+
+    // 1. Default behavior: uses email.from() in MAIL FROM.
+    let default_app = app_with_envs([
+        ("MAIL_MAILER", "smtp"),
+        ("MAIL_HOST", "127.0.0.1"),
+        ("MAIL_PORT", &port),
+        ("MAIL_FROM_ADDRESS", "hello@acme.test"),
+    ]);
+
+    default_app
+        .scope(async || {
+            mail::to("user@example.com")
+                .send(Message::new().subject("Default envelope").text("Body 1"))
+                .await
+        })
+        .await
+        .unwrap();
+
+    // 2. Mailer-level MAIL_ENVELOPE_FROM overrides MAIL FROM, keeps From: header untouched.
+    let env_app = app_with_envs([
+        ("MAIL_MAILER", "smtp"),
+        ("MAIL_HOST", "127.0.0.1"),
+        ("MAIL_PORT", &port),
+        ("MAIL_FROM_ADDRESS", "hello@acme.test"),
+        ("MAIL_ENVELOPE_FROM", "bounces@return.acme.test"),
+    ]);
+
+    env_app
+        .scope(async || {
+            mail::to("user@example.com")
+                .send(Message::new().subject("Mailer default").text("Body 2"))
+                .await
+        })
+        .await
+        .unwrap();
+
+    // 3. Per-message EnvelopeFrom option overrides mailer default, keeps From: header untouched.
+    env_app
+        .scope(async || {
+            mail::to("user@example.com")
+                .send(
+                    Message::new()
+                        .subject("Per-message VERP")
+                        .text("Body 3")
+                        .with(EnvelopeFrom("bounce+order42@verp.acme.test".into())),
+                )
+                .await
+        })
+        .await
+        .unwrap();
+
+    // 4. Programmatic .envelope_from(...) builder on a named mailer overrides MAIL FROM.
+    let builder_app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(SmtpServiceProvider);
+        })
+        .with_envs([("MAIL_FROM_ADDRESS", "billing@acme.test")])
+        .with_config(move |config, _| {
+            config.mail.add_mailer(
+                "billing",
+                SmtpMailer::new("127.0.0.1")
+                    .port(server.port)
+                    .encryption(Encryption::None)
+                    .envelope_from("returns@billing.acme.test"),
+            );
+        })
+        .create();
+
+    builder_app
+        .scope(async || {
+            mail::mailer("billing")
+                .to("user@example.com")
+                .send(Message::new().subject("Builder override").text("Body 4"))
+                .await
+        })
+        .await
+        .unwrap();
+
+    let recorded = server.snapshot();
+    assert_eq!(
+        recorded.mail_from,
+        vec![
+            "<hello@acme.test>",
+            "<bounces@return.acme.test>",
+            "<bounce+order42@verp.acme.test>",
+            "<returns@billing.acme.test>",
+        ]
+    );
+    assert_eq!(recorded.data.len(), 4);
+    assert!(recorded.data[0].contains("hello@acme.test"));
+    assert!(recorded.data[1].contains("hello@acme.test"));
+    assert!(!recorded.data[1].contains("bounces@return.acme.test"));
+    assert!(recorded.data[2].contains("hello@acme.test"));
+    assert!(!recorded.data[2].contains("bounce+order42@verp.acme.test"));
+    assert!(recorded.data[3].contains("billing@acme.test"));
+    assert!(!recorded.data[3].contains("returns@billing.acme.test"));
+}
+
+#[tokio::test]
+async fn invalid_per_message_envelope_from_returns_refused_message_error() {
+    let server = MockSmtpServer::start(MockBehavior::default()).await;
+    let port = server.port.to_string();
+
+    let app = app_with_envs([
+        ("MAIL_MAILER", "smtp"),
+        ("MAIL_HOST", "127.0.0.1"),
+        ("MAIL_PORT", &port),
+        ("MAIL_FROM_ADDRESS", "hello@acme.test"),
+    ]);
+
+    let err = app
+        .scope(async || {
+            mail::to("user@example.com")
+                .send(
+                    Message::new()
+                        .subject("Bad envelope")
+                        .text("Body")
+                        .with(EnvelopeFrom("not-a-valid-address".into())),
+                )
+                .await
+        })
+        .await
+        .unwrap_err();
+
+    let smtp_err = err.downcast_ref::<SmtpError>().expect("expected SmtpError");
+    assert_eq!(smtp_err.kind(), SmtpErrorKind::Message);
+    assert!(smtp_err.is_refused());
+    assert!(has_refused_cause(&err));
 }
 
 #[tokio::test]

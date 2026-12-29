@@ -83,7 +83,7 @@ mod error;
 mod mailer;
 mod round_robin;
 
-pub use crate::adapter::{SmtpServiceProvider, register};
+pub use crate::adapter::{EnvelopeFrom, SmtpServiceProvider, register};
 pub use crate::config::{
     DEFAULT_HOST, DEFAULT_POOL_IDLE_TIMEOUT, DEFAULT_POOL_MAX_CONNECTIONS, DEFAULT_PORT,
     DEFAULT_TIMEOUT, DRIVER, Encryption, ROUND_ROBIN_DRIVER, Security, SmtpMailer,

@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::str::FromStr;
 use std::sync::RwLock;
 
 use lettre::address::Envelope;
@@ -11,7 +10,9 @@ use lettre::transport::smtp::extension::ClientId;
 use lettre::transport::smtp::{AsyncSmtpTransportBuilder, PoolConfig};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
 
-use crate::config::{CONNECT_TIMEOUT, Security, SmtpMailer, load_ca_certificate};
+use crate::config::{
+    CONNECT_TIMEOUT, Security, SmtpMailer, load_ca_certificate, parse_smtp_address,
+};
 use crate::error::{ConfigError, SmtpError, classify_lettre, invalid_message, timed_out};
 
 /// Framework-agnostic asynchronous SMTP transport backed by `lettre` (`Tokio1` + `rustls`).
@@ -221,17 +222,7 @@ fn build_envelope(sender: &str, recipients: &[&str]) -> Result<Envelope, SmtpErr
 }
 
 fn parse_address(raw: &str) -> Result<lettre::Address, SmtpError> {
-    let (local, domain) = raw.rsplit_once('@').ok_or_else(|| {
-        invalid_message(format!(
-            "`{raw}` is not a valid email address (missing `@`)"
-        ))
-    })?;
-
-    let ascii_domain = idna::domain_to_ascii(domain)
-        .map_err(|error| invalid_message(format!("`{raw}` has an invalid domain ({error})")))?;
-
-    lettre::Address::from_str(&format!("{local}@{ascii_domain}"))
-        .map_err(|error| invalid_message(format!("`{raw}` is not a valid email address ({error})")))
+    parse_smtp_address(raw).map_err(invalid_message)
 }
 
 fn build_client_id(domain: &str) -> Result<ClientId, ConfigError> {
