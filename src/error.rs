@@ -298,6 +298,71 @@ fn has_tls_cause(error: &LettreError) -> bool {
     INDICATORS.iter().any(|indicator| text.contains(indicator))
 }
 
+/// Returns `true` when `error` indicates a pooled connection was already closed or reset by the
+/// remote server, making a single retry on a fresh connection safe.
+///
+/// Explicitly excludes `4xx`/`5xx` SMTP rejections, timeouts, TLS failures, client protocol
+/// errors, and initial `ConnectionRefused` errors.
+pub(crate) fn is_stale_connection_error(error: &LettreError) -> bool {
+    const STALE_INDICATORS: [&str; 7] = [
+        "incomplete response",
+        "unexpected eof",
+        "broken pipe",
+        "connection reset",
+        "connection aborted",
+        "connection closed",
+        "not connected",
+    ];
+
+    if error.is_permanent()
+        || error.is_transient()
+        || error.is_timeout()
+        || error.is_tls()
+        || error.is_client()
+        || has_tls_cause(error)
+    {
+        return false;
+    }
+
+    if error
+        .status()
+        .is_some_and(|status| status.to_string() == "221")
+    {
+        return true;
+    }
+
+    if has_stale_io_cause(error) {
+        return true;
+    }
+
+    let text = error_chain_lowercase(error);
+    if text.contains("connection refused") {
+        return false;
+    }
+
+    STALE_INDICATORS
+        .iter()
+        .any(|indicator| text.contains(indicator))
+}
+
+fn has_stale_io_cause(error: &dyn StdError) -> bool {
+    let mut current = error.source();
+    while let Some(cause) = current {
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            return matches!(
+                io_err.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::NotConnected
+            );
+        }
+        current = cause.source();
+    }
+    false
+}
+
 /// Replaces any occurrence of `password` in `message` with `[redacted]`.
 pub(crate) fn redact_password(message: String, password: Option<&str>) -> String {
     match password {

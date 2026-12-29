@@ -33,6 +33,9 @@ struct MockBehavior {
     data_reply: Option<String>,
     /// Delay applied on the first connection's `DATA` completion only.
     first_data_delay: Option<Duration>,
+    /// Close the first TCP connection immediately after acknowledging the first email,
+    /// simulating an SMTP server (such as Mailpit) dropping an idle pooled connection.
+    close_after_first_email: bool,
 }
 
 impl Default for MockBehavior {
@@ -43,6 +46,7 @@ impl Default for MockBehavior {
             rcpt_reply: None,
             data_reply: None,
             first_data_delay: None,
+            close_after_first_email: false,
         }
     }
 }
@@ -240,6 +244,11 @@ async fn handle_data(
     } else {
         let _ = writer.write_all(b"250 2.0.0 Queued\r\n").await;
     }
+
+    if connection_index == 1 && behavior.close_after_first_email {
+        let _ = writer.shutdown().await;
+        return false;
+    }
     true
 }
 
@@ -412,6 +421,7 @@ async fn permanent_5xx_rejection_is_classified_as_refused() {
     assert_eq!(smtp_err.code(), Some(550));
     assert!(smtp_err.is_refused());
     assert!(has_refused_cause(&err));
+    assert_eq!(server.snapshot().connections, 1);
 }
 
 #[tokio::test]
@@ -443,6 +453,7 @@ async fn transient_4xx_rejection_is_retryable_and_not_refused() {
     assert_eq!(smtp_err.code(), Some(451));
     assert!(!smtp_err.is_refused());
     assert!(!has_refused_cause(&err));
+    assert_eq!(server.snapshot().connections, 1);
 }
 
 #[tokio::test]
@@ -870,6 +881,52 @@ async fn invalid_per_message_envelope_from_returns_refused_message_error() {
     assert_eq!(smtp_err.kind(), SmtpErrorKind::Message);
     assert!(smtp_err.is_refused());
     assert!(has_refused_cause(&err));
+}
+
+#[tokio::test]
+async fn retries_once_on_fresh_connection_when_server_closes_idle_pooled_socket() {
+    let server = MockSmtpServer::start(MockBehavior {
+        close_after_first_email: true,
+        ..MockBehavior::default()
+    })
+    .await;
+    let port = server.port.to_string();
+
+    let app = app_with_envs([
+        ("MAIL_MAILER", "smtp"),
+        ("MAIL_HOST", "127.0.0.1"),
+        ("MAIL_PORT", &port),
+        ("MAIL_POOL_IDLE_TIMEOUT", "60"),
+    ]);
+
+    app.scope(async || {
+        mail::to("first@example.com")
+            .send(Message::new().subject("First").text("Opens connection 1"))
+            .await?;
+
+        // Give the kernel a moment to deliver TCP FIN while still well within the 60s idle window.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        mail::to("second@example.com")
+            .send(
+                Message::new()
+                    .subject("Second")
+                    .text("Recovers on fresh connection 2"),
+            )
+            .await?;
+
+        Ok::<(), laravel::Error>(())
+    })
+    .await
+    .unwrap();
+
+    let recorded = server.snapshot();
+    assert_eq!(recorded.connections, 2);
+    assert_eq!(
+        recorded.rcpt_to,
+        vec!["<first@example.com>", "<second@example.com>"]
+    );
+    assert_eq!(recorded.data.len(), 2);
 }
 
 #[tokio::test]

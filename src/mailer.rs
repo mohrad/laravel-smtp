@@ -13,7 +13,9 @@ use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
 use crate::config::{
     CONNECT_TIMEOUT, Security, SmtpMailer, load_ca_certificate, parse_smtp_address,
 };
-use crate::error::{ConfigError, SmtpError, classify_lettre, invalid_message, timed_out};
+use crate::error::{
+    ConfigError, SmtpError, classify_lettre, invalid_message, is_stale_connection_error, timed_out,
+};
 
 /// Framework-agnostic asynchronous SMTP transport backed by `lettre` (`Tokio1` + `rustls`).
 ///
@@ -99,6 +101,11 @@ impl SmtpTransport {
     /// converted to ASCII (Punycode) via IDNA. The configured [`SmtpMailer::timeout`] is
     /// enforced across the entire send operation.
     ///
+    /// If the send fails because a pooled connection was already closed or reset by the remote
+    /// server (for example, an aggressive server idle timeout such as Mailpit), the transport
+    /// rotates to a fresh connection pool and retries once within the remaining timeout budget.
+    /// Real SMTP rejections (`4xx`/`5xx`), timeouts, and TLS errors are never retried here.
+    ///
     /// # Errors
     ///
     /// Returns [`SmtpError`] if the envelope is invalid, the timeout elapses, or the SMTP
@@ -110,21 +117,40 @@ impl SmtpTransport {
         raw_mime: &[u8],
     ) -> Result<(), SmtpError> {
         let envelope = build_envelope(sender, recipients)?;
+        let deadline = tokio::time::Instant::now() + self.mailer.timeout;
 
+        match self.send_once(&envelope, raw_mime, deadline).await {
+            Ok(()) => Ok(()),
+            Err(SendAttemptError::Lettre(error)) if is_stale_connection_error(&error) => {
+                self.rotate_pool();
+                self.send_once(&envelope, raw_mime, deadline)
+                    .await
+                    .map_err(|err| err.into_smtp_error(&self.mailer))
+            }
+            Err(err) => Err(err.into_smtp_error(&self.mailer)),
+        }
+    }
+
+    async fn send_once(
+        &self,
+        envelope: &Envelope,
+        raw_mime: &[u8],
+        deadline: tokio::time::Instant,
+    ) -> Result<(), SendAttemptError> {
         let reset_guard = PoolResetGuard::arm(self);
         let client = self.client();
-        let send_future = client.send_raw(&envelope, raw_mime);
+        let send_future = client.send_raw(envelope, raw_mime);
 
-        match tokio::time::timeout(self.mailer.timeout, send_future).await {
+        match tokio::time::timeout_at(deadline, send_future).await {
             Ok(Ok(_response)) => {
                 reset_guard.disarm();
                 Ok(())
             }
             Ok(Err(error)) => {
                 reset_guard.disarm();
-                Err(classify_lettre(&error, &self.mailer))
+                Err(SendAttemptError::Lettre(error))
             }
-            Err(_elapsed) => Err(timed_out(&self.mailer)),
+            Err(_elapsed) => Err(SendAttemptError::Timeout),
         }
     }
 
@@ -149,6 +175,20 @@ impl fmt::Debug for SmtpTransport {
         f.debug_struct("SmtpTransport")
             .field("mailer", &self.mailer)
             .finish_non_exhaustive()
+    }
+}
+
+enum SendAttemptError {
+    Lettre(lettre::transport::smtp::Error),
+    Timeout,
+}
+
+impl SendAttemptError {
+    fn into_smtp_error(self, mailer: &SmtpMailer) -> SmtpError {
+        match self {
+            Self::Lettre(error) => classify_lettre(&error, mailer),
+            Self::Timeout => timed_out(mailer),
+        }
     }
 }
 
